@@ -12,6 +12,7 @@ import {
 } from '../../domain/dte/ports/invoice.repository.js';
 import {
   SII_GATEWAY_TOKEN,
+  SiiDteStatusGateway,
   SiiGateway
 } from '../../domain/sii/ports/sii-gateway.port.js';
 import { SiiHttpGateway } from '../../infrastructure/sii/sii-http.gateway.js';
@@ -19,6 +20,7 @@ import { SiiTokenCache } from '../../infrastructure/sii/sii-token-cache.js';
 import { AuthenticateSiiUseCase } from '../../application/use-cases/authenticate-sii.use-case.js';
 import { SubmitEnvioDteUseCase } from '../../application/use-cases/submit-envio-dte.use-case.js';
 import { QueryEnvioStatusUseCase } from '../../application/use-cases/query-envio-status.use-case.js';
+import { QueryDteStatusUseCase } from '../../application/use-cases/query-dte-status.use-case.js';
 
 @Module({
   imports: [CertificateModule, forwardRef(() => DteModule)],
@@ -48,6 +50,12 @@ import { QueryEnvioStatusUseCase } from '../../application/use-cases/query-envio
       inject: [AuthenticateSiiUseCase, SII_GATEWAY_TOKEN]
     },
     {
+      provide: QueryDteStatusUseCase,
+      useFactory: (authUc: AuthenticateSiiUseCase, gateway: SiiDteStatusGateway) =>
+        new QueryDteStatusUseCase(authUc, gateway),
+      inject: [AuthenticateSiiUseCase, SII_GATEWAY_TOKEN]
+    },
+    {
       provide: QueryEnvioStatusUseCase,
       useFactory: (
         authUc: AuthenticateSiiUseCase,
@@ -66,7 +74,8 @@ import { QueryEnvioStatusUseCase } from '../../application/use-cases/query-envio
     SiiTokenCache,
     AuthenticateSiiUseCase,
     SubmitEnvioDteUseCase,
-    QueryEnvioStatusUseCase
+    QueryEnvioStatusUseCase,
+    QueryDteStatusUseCase
   ]
 })
 export class SiiModule {}

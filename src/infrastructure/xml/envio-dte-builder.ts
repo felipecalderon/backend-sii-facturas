@@ -1,4 +1,8 @@
 import { SignedXml } from 'xml-crypto';
+import { DteSigner } from '../crypto/dte-signer.js';
+import { findXmlFragments, readXmlAttribute } from './xml-fragments.js';
+import { formatSiiTimestamp, readSiiTimestamp } from './sii-timestamps.js';
+import { buildSiiKeyInfo, formatSiiSignature } from '../crypto/sii-signature-format.js';
 import { DigitalCertificate } from '../../domain/certificate/values/digital-certificate.vo.js';
 import { Rut } from '../../domain/shared/rut.vo.js';
 import { FiscalValidationError } from '../../domain/dte/errors/fiscal-domain.error.js';
@@ -54,17 +58,18 @@ export class EnvioDteBuilder {
     const tipoDte = options.tipoDte ?? 33;
     const nroDte = signedDteXmls.length;
 
-    const tmstDate = options.tmstFirmaEnv ?? new Date();
-    const tmstStr = EnvioDteBuilder.formatIsoTimestamp(tmstDate);
-
-    // 1. Limpiar declaraciones XML y dejar que el DTE herede el namespace del sobre.
-    // Se conserva xsi (contexto de C14N de la firma DTE) y el texto interno,
-    // porque C14N también los incluye en sus respectivas firmas.
-    const cleanedDtes = signedDteXmls.map((xml) =>
-      EnvioDteBuilder.removeDteNamespaceDeclaration(
-        xml.replace(/<\?xml[\s\S]*?\?>/i, '').trim()
-      )
-    );
+    // El prólogo queda fuera del fragmento. Las etiquetas y el contenido del
+    // DTE se copian literalmente antes de firmar SetDTE.
+    const dteFragments = signedDteXmls.map((xml) => {
+      const fragment = xml.replace(/^\uFEFF?\s*(?:<\?xml\s[^?]*\?>\s*)?/, '').trimEnd();
+      const [root, ...otherDtes] = findXmlFragments(fragment, 'DTE');
+      if (root?.start !== 0 || root.end !== fragment.length || otherDtes.length) {
+        throw new FiscalValidationError(
+          'El XML firmado debe tener un nodo raíz DTE para integrarse en EnvioDTE'
+        );
+      }
+      return fragment;
+    });
 
     // 2. Construir árbol XML preliminar de EnvioDTE respetando saltos e indentación del estándar SII
     const unsignedEnvioXml =
@@ -76,13 +81,13 @@ export class EnvioDteBuilder {
       `  <RutReceptor>${rutReceptorStr}</RutReceptor>\n` +
       `  <FchResol>${fchResol}</FchResol>\n` +
       `  <NroResol>${nroResol}</NroResol>\n` +
-      `  <TmstFirmaEnv>${tmstStr}</TmstFirmaEnv>\n` +
+      `  <TmstFirmaEnv></TmstFirmaEnv>\n` +
       `  <SubTotDTE>\n` +
       `   <TpoDTE>${tipoDte}</TpoDTE>\n` +
       `   <NroDTE>${nroDte}</NroDTE>\n` +
       `  </SubTotDTE>\n` +
       ` </Caratula>\n` +
-      cleanedDtes.join('\n') +
+      dteFragments.join('\n') +
       `\n</SetDTE>\n` +
       `</EnvioDTE>`;
 
@@ -109,96 +114,89 @@ export class EnvioDteBuilder {
       digestAlgorithm: 'http://www.w3.org/2000/09/xmldsig#sha1'
     });
 
-    const { modulus, exponent } = certificate.getModulusAndExponent();
-    const cleanCert = certificate.getCleanCertificate();
+    sig.getKeyInfoContent = () => buildSiiKeyInfo(certificate);
 
-    // Construir KeyInfo con KeyValue (RSA) y X509Data con saltos de línea para evitar CHR-00002
-    sig.getKeyInfoContent = () => {
-      return (
-        '\n<KeyValue>\n' +
-        `<RSAKeyValue>\n<Modulus>${modulus}</Modulus>\n<Exponent>${exponent}</Exponent>\n</RSAKeyValue>\n` +
-        '</KeyValue>\n' +
-        `<X509Data>\n<X509Certificate>${cleanCert}</X509Certificate>\n</X509Data>`
-      );
-    };
-
-    sig.computeSignature(unsignedEnvioXml, {
+    const documentTimestamps = dteFragments.map((xml) => ({
+      tsted: readSiiTimestamp(xml, 'TSTED'),
+      tmstFirma: readSiiTimestamp(xml, 'TmstFirma')
+    }));
+    const tmstFirmaEnv = formatSiiTimestamp(options.tmstFirmaEnv ?? new Date());
+    for (const { tsted, tmstFirma } of documentTimestamps) {
+      if (tsted > tmstFirma || tmstFirma > tmstFirmaEnv) {
+        throw new FiscalValidationError('El envío requiere TSTED <= TmstFirma <= TmstFirmaEnv');
+      }
+    }
+    const xmlToSign = unsignedEnvioXml.replace(
+      '<TmstFirmaEnv></TmstFirmaEnv>',
+      `<TmstFirmaEnv>${tmstFirmaEnv}</TmstFirmaEnv>`
+    );
+    sig.computeSignature(xmlToSign, {
       location: {
         reference: `//*[local-name()='SetDTE']`,
         action: 'after'
       }
     });
 
-    let signedXml = sig.getSignedXml();
-    // Asegurar saltos de línea para que ninguna línea exceda el buffer del SII (CHR-00002: Line too long)
-    signedXml = signedXml
-      .replace(/<\/SetDTE><Signature\b/, '</SetDTE>\n<Signature')
-      .replace(
-        /<\/SignedInfo><SignatureValue>/,
-        '</SignedInfo>\n<SignatureValue>'
-      )
-      .replace(/<\/SignatureValue><KeyInfo>/, '</SignatureValue>\n<KeyInfo>')
-      .replace(/<\/KeyInfo><\/Signature>/, '</KeyInfo>\n</Signature>')
-      .replace(/<\/Signature><\/EnvioDTE>/, '</Signature>\n</EnvioDTE>');
-
+    // Insertar solo la firma exterior y conservar SetDTE con los DTE ya firmados.
+    const signature = formatSiiSignature(sig.getSignatureXml());
+    const signedXml = xmlToSign.replace(
+      /<\/SetDTE>(?=\s*<\/EnvioDTE>)/,
+      () => `</SetDTE>\n${signature}`
+    );
     return `<?xml version="1.0" encoding="ISO-8859-1"?>\n${signedXml}`;
   }
 
   public static verify(envioDteXml: string): boolean {
     try {
+      const [set, signature, ...remaining] = findXmlFragments(
+        envioDteXml, 'EnvioDTE/SetDTE', 'EnvioDTE/Signature'
+      );
+      if (set?.path !== 'EnvioDTE/SetDTE' || signature?.path !== 'EnvioDTE/Signature' || remaining.length) {
+        return false;
+      }
+      const setId = readXmlAttribute(set.openingTag, 'ID');
+      if (!setId) return false;
+
       const sig = new SignedXml({
         getCertFromKeyInfo: SignedXml.getCertFromKeyInfo
       });
       sig.idAttributes = ['ID', 'Id', 'id'];
 
-      const matches = envioDteXml.match(/<Signature[\s\S]*?<\/Signature>/gi);
-      if (!matches) {
-        return false;
-      }
-
-      // La firma del sobre EnvioDTE es la que referencia URI="#SetDoc"
-      const envioSig = matches.find((s) => s.includes('URI="#SetDoc"'));
-      if (!envioSig) {
-        return false;
-      }
-
-      sig.loadSignature(envioSig);
-      return sig.checkSignature(envioDteXml);
+      sig.loadSignature(envioDteXml.slice(signature.start, signature.end));
+      const [reference, ...otherReferences] = sig.getReferences();
+      return reference?.uri === `#${setId}` &&
+        otherReferences.length === 0 && sig.checkSignature(envioDteXml);
     } catch {
       return false;
     }
   }
 
-  private static removeDteNamespaceDeclaration(xml: string): string {
-    const rootTagMatch = xml.match(/^<DTE\b[^>]*>/);
-    if (!rootTagMatch) {
+  public static validateSignatures(envioDteXml: string, referenceIds: readonly string[]): void {
+    const expectedIds = new Set(referenceIds);
+    if (expectedIds.size === 0 || expectedIds.size !== referenceIds.length) {
       throw new FiscalValidationError(
-        'El XML firmado debe tener un nodo raíz DTE para integrarse en EnvioDTE'
+        'El EnvioDTE debe incluir referencias de Documento únicas para validar sus firmas'
       );
     }
-
-    const rootTag = rootTagMatch[0];
-    const hasSiiNamespace =
-      rootTag.includes('xmlns="http://www.sii.cl/SiiDte"') ||
-      rootTag.includes("xmlns='http://www.sii.cl/SiiDte'");
-    if (!hasSiiNamespace) {
+    const fragments = findXmlFragments(envioDteXml, 'EnvioDTE/SetDTE/DTE');
+    if (fragments.length !== expectedIds.size) {
       throw new FiscalValidationError(
-        'El nodo raíz DTE debe declarar el namespace oficial SII antes de integrarse en EnvioDTE'
+        `El EnvioDTE contiene ${fragments.length} DTE, pero se recibieron ${expectedIds.size} facturas`
       );
     }
-
-    // El sobre EnvioDTE ya declara xmlns="http://www.sii.cl/SiiDte" y xmlns:xsi.
-    // En el formato oficial del SII (DTE33-ejemplo.xml), el nodo anidado es exactamente <DTE version="1.0">.
-    return `<DTE version="1.0">${xml.slice(rootTag.length)}`;
-  }
-
-  private static formatIsoTimestamp(date: Date): string {
-    const year = date.getFullYear();
-    const month = String(date.getMonth() + 1).padStart(2, '0');
-    const day = String(date.getDate()).padStart(2, '0');
-    const hours = String(date.getHours()).padStart(2, '0');
-    const minutes = String(date.getMinutes()).padStart(2, '0');
-    const seconds = String(date.getSeconds()).padStart(2, '0');
-    return `${year}-${month}-${day}T${hours}:${minutes}:${seconds}`;
+    for (const { start, end } of fragments) {
+      const dteXml = envioDteXml.slice(start, end);
+      const [document] = findXmlFragments(dteXml, 'DTE/Documento');
+      const id = document && readXmlAttribute(document.openingTag, 'ID');
+      if (!id || !expectedIds.delete(id)) {
+        throw new FiscalValidationError('El EnvioDTE contiene un Documento sin referencia esperada o con ID duplicado');
+      }
+      if (!DteSigner.verify(dteXml, id)) {
+        throw new FiscalValidationError(`El DTE con referencia ${id} no tiene una firma XMLDSig individual válida`);
+      }
+    }
+    if (!EnvioDteBuilder.verify(envioDteXml)) {
+      throw new FiscalValidationError('La firma XMLDSig del SetDTE no es válida');
+    }
   }
 }

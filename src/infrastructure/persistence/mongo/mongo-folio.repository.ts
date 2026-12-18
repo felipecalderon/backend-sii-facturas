@@ -8,10 +8,13 @@ import {
   SaveCafResult
 } from '../../../domain/folio/ports/folio.repository.js';
 import { Caf } from '../../../domain/folio/entities/caf.entity.js';
+import { cafDocumentPattern, cafKeyPattern, configuredCafEnvironment } from '../../../domain/folio/caf-environment.js';
+import type { SiiEnvironment } from '../../../domain/sii/values/sii-domain.types.js';
 import { TipoDte } from '../../../domain/dte/values/dte-type.vo.js';
 import { Rut } from '../../../domain/shared/rut.vo.js';
 import {
   FoliosExhaustedError,
+  InvalidCafXmlError,
   NoActiveCafError
 } from '../../../domain/folio/errors/folio-domain.error.js';
 import { CafDocument, getCafModel } from './schemas/caf.schema.js';
@@ -29,6 +32,11 @@ export class MongoFolioRepository implements FolioRepository {
   }
 
   public async saveCaf(caf: Caf): Promise<SaveCafResult> {
+    const environment = configuredCafEnvironment();
+    const keyPattern = cafKeyPattern(environment);
+    if (!keyPattern.test(caf.cafXml)) {
+      throw new InvalidCafXmlError(`El CAF no corresponde al ambiente ${environment}`);
+    }
     const document = this.toDocument(caf);
     let lastError: unknown;
 
@@ -47,6 +55,8 @@ export class MongoFolioRepository implements FolioRepository {
         // no se modifica estado ni se reinicia la secuencia de folios.
         const existing = await this.cafModel.findOne({
           tenantId: caf.tenantId,
+          tipoDte: caf.tipoDte.code,
+          cafXml: keyPattern,
           cafHash: document.cafHash
         });
         if (existing) {
@@ -55,10 +65,28 @@ export class MongoFolioRepository implements FolioRepository {
 
         // Conflicto por el índice único de CAF activo: desactivar el previo y reintentar.
         if (caf.activo) {
+          // El índice histórico admite un activo por tenant y tipo. No sustituir
+          // el de otro ambiente o emisor para resolver una colisión.
+          const incompatible = await this.cafModel.findOne({
+            tenantId: caf.tenantId,
+            tipoDte: caf.tipoDte.code,
+            activo: true,
+            $or: [
+              { cafXml: { $not: keyPattern } },
+              { rutEmisor: { $ne: document.rutEmisor } }
+            ]
+          });
+          if (incompatible) {
+            throw new InvalidCafXmlError(
+              'Ya existe un CAF activo de otro ambiente o emisor para este tenant y tipo de DTE'
+            );
+          }
           await this.cafModel.updateMany(
             {
               tenantId: caf.tenantId,
               tipoDte: caf.tipoDte.code,
+              rutEmisor: document.rutEmisor,
+              cafXml: keyPattern,
               activo: true
             },
             { $set: { activo: false } }
@@ -78,12 +106,14 @@ export class MongoFolioRepository implements FolioRepository {
 
   public async findActiveCaf(
     tenantId: string,
-    tipoDte: TipoDte
+    tipoDte: TipoDte,
+    environment: SiiEnvironment = configuredCafEnvironment()
   ): Promise<Caf | null> {
     const doc = await this.cafModel
       .findOne({
         tenantId,
         tipoDte: tipoDte.code,
+        cafXml: cafKeyPattern(environment),
         activo: true
       })
       .exec();
@@ -97,13 +127,21 @@ export class MongoFolioRepository implements FolioRepository {
 
   public async allocateNextFolio(
     tenantId: string,
-    tipoDte: TipoDte
+    tipoDte: TipoDte,
+    environment: SiiEnvironment,
+    rutEmisor?: string
   ): Promise<{ folio: number; caf: Caf }> {
+    const scope = {
+      tenantId,
+      tipoDte: tipoDte.code,
+      cafXml: cafKeyPattern(environment),
+      ...(tipoDte.isNote() ? { $and: [{ cafXml: cafDocumentPattern(tipoDte.code) }] } : {}),
+      ...(rutEmisor ? { rutEmisor } : {})
+    };
     // Asignación atómica mediante findOneAndUpdate con $expr y $inc
     const updatedDoc = await this.cafModel.findOneAndUpdate(
       {
-        tenantId,
-        tipoDte: tipoDte.code,
+        ...scope,
         activo: true,
         $expr: { $lt: ['$ultimoFolioAsignado', '$rangoHasta'] }
       },
@@ -133,10 +171,7 @@ export class MongoFolioRepository implements FolioRepository {
     // Si no encontró coincidencia, determinar la causa: sin CAF registrado o folios agotados
     const anyCaf = await this.cafModel
       .findOne(
-        {
-          tenantId,
-          tipoDte: tipoDte.code
-        },
+        scope,
         { rangoHasta: 1 }
       )
       .sort({ rangoHasta: -1, createdAt: -1 });
@@ -150,11 +185,13 @@ export class MongoFolioRepository implements FolioRepository {
 
   public async getFolioStatus(
     tenantId: string,
-    tipoDte: TipoDte
+    tipoDte: TipoDte,
+    environment: SiiEnvironment = configuredCafEnvironment()
   ): Promise<FolioStatus | null> {
     const doc = await this.cafModel.findOne({
       tenantId,
       tipoDte: tipoDte.code,
+      cafXml: cafKeyPattern(environment),
       activo: true
     });
 

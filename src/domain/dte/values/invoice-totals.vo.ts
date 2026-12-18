@@ -4,6 +4,7 @@ import {
   FiscalValidationError
 } from '../errors/fiscal-domain.error.js';
 import { InvoiceItem } from '../entities/invoice-item.entity.js';
+import type { TipoDte } from './dte-type.vo.js';
 
 export interface InvoiceTotalsProps {
   montoNeto: Money;
@@ -64,6 +65,55 @@ export class InvoiceTotals {
     return new InvoiceTotals(props);
   }
 
+  public static forInvoice(
+    tipoDte: TipoDte,
+    items: InvoiceItem[],
+    tasaIva?: number
+  ): InvoiceTotals {
+    if (!items.length) {
+      throw new FiscalValidationError('Una factura debe contener al menos un ítem');
+    }
+    if (!tipoDte.isFacturaElectronica() && !tipoDte.isFacturaExenta()) {
+      throw new FiscalValidationError('La emisión de facturas admite únicamente DTE 33 y 34');
+    }
+    const exenta = tipoDte.isFacturaExenta();
+    if (exenta && items.some((item) => item.esExento !== true)) {
+      throw new FiscalValidationError('El DTE 34 requiere esExento=true en todas las líneas');
+    }
+    if (exenta && tasaIva !== undefined && tasaIva !== 0) {
+      throw new FiscalValidationError('El DTE 34 requiere omitir tasaIva o indicar 0');
+    }
+    if (!exenta && items.every((item) => item.esExento)) {
+      throw new FiscalValidationError('Una factura con todas sus líneas exentas debe ser DTE 34');
+    }
+    const totals = InvoiceTotals.calculateFromItems(
+      items,
+      exenta ? 0 : tasaIva ?? 19,
+      items[0].precioUnitario.currency
+    );
+    if (exenta) totals.validateExempt(items);
+    return totals;
+  }
+
+  public validateExempt(items: readonly InvoiceItem[]): void {
+    const sum = items.reduce((total, item) => total + item.getMontoItemClp(), 0);
+    if (
+      !items.length ||
+      items.some((item) => !item.esExento || item.precioUnitario.isZero()) ||
+      this.tasaIva !== 0 ||
+      !this.montoNeto.isZero() ||
+      !this.montoIva.isZero() ||
+      !Number.isSafeInteger(sum) ||
+      sum < 0 ||
+      this.getExentoClp() !== sum ||
+      this.getTotalClp() !== sum
+    ) {
+      throw new FiscalValidationError(
+        'El DTE 34 exige precios positivos, MntExe y MntTotal iguales a la suma de las líneas exentas, sin neto ni IVA'
+      );
+    }
+  }
+
   public static calculateFromItems(
     items: InvoiceItem[],
     tasaIva: number = 19,
@@ -79,7 +129,7 @@ export class InvoiceTotals {
     let exentoSum = Money.zero(currency);
 
     for (const item of items) {
-      // In SII DTE 33, each item's subtotal is rounded to CLP integer
+      // Sumar los importes de línea redondeados a pesos, como en MontoItem.
       const itemClp = Money.fromInteger(item.getMontoItemClp(), currency);
       if (item.esExento) {
         exentoSum = exentoSum.add(itemClp);

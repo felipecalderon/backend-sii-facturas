@@ -1,6 +1,8 @@
 import { FolioRepository } from '../../domain/folio/ports/folio.repository.js';
 import { Caf } from '../../domain/folio/entities/caf.entity.js';
 import { CafXmlParser } from '../../infrastructure/caf/caf-xml-parser.js';
+import { cafKeyPattern, configuredCafEnvironment } from '../../domain/folio/caf-environment.js';
+import { InvalidCafXmlError } from '../../domain/folio/errors/folio-domain.error.js';
 
 export interface ImportCafDto {
   tenantId: string;
@@ -23,6 +25,10 @@ export class ImportCafUseCase {
 
   public async execute(dto: ImportCafDto): Promise<ImportCafResult> {
     const parsed = CafXmlParser.parse(dto.xmlContent);
+    const environment = configuredCafEnvironment();
+    if (!cafKeyPattern(environment).test(parsed.cafXml)) {
+      throw new InvalidCafXmlError(`El IDK del CAF no corresponde al ambiente ${environment}`);
+    }
 
     const caf = Caf.create({
       tenantId: dto.tenantId,

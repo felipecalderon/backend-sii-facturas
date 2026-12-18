@@ -21,8 +21,8 @@ import { XsdValidator } from '../../infrastructure/xml/xsd-validator.js';
 describe('SubmitEnvioDteUseCase', () => {
   let mockAuthUseCase: AuthenticateSiiUseCase;
   let mockSiiGateway: SiiGateway;
-  const validEnvioDteXml =
-    '<EnvioDTE><SetDTE><DTE><Documento ID="F55T33"></Documento></DTE></SetDTE></EnvioDTE>';
+  const dteFragment = '<DTE><Documento ID="F55T33"></Documento></DTE>';
+  const validEnvioDteXml = `<EnvioDTE><SetDTE>${dteFragment}</SetDTE></EnvioDTE>`;
 
   const getSignedInvoice = (
     tenantId = 'tenant-submit',
@@ -64,6 +64,7 @@ describe('SubmitEnvioDteUseCase', () => {
     inv.sign(
       '<DTE version="1.0"><Documento ID="F55T33"></Documento><Signature></Signature></DTE>'
     );
+    inv.markPersisted();
     return inv;
   };
 
@@ -102,6 +103,7 @@ describe('SubmitEnvioDteUseCase', () => {
       tenantId: 'tenant-submit',
       invoices: [invoice],
       envioDteXml: validEnvioDteXml,
+      beforeSend: vi.fn(),
       rutSender: Rut.of('15123456-9'),
       environment: 'CERTIFICATION'
     });
@@ -119,7 +121,7 @@ describe('SubmitEnvioDteUseCase', () => {
     expect(XsdValidator.validateEnvioDte).toHaveBeenCalledWith(
       validEnvioDteXml
     );
-    expect(DteSigner.verify).toHaveBeenCalledWith(validEnvioDteXml, 'F55T33');
+    expect(DteSigner.verify).toHaveBeenCalledWith(dteFragment, 'F55T33');
     expect(EnvioDteBuilder.verify).toHaveBeenCalledWith(validEnvioDteXml);
     expect(mockSiiGateway.sendDte).toHaveBeenCalledWith(
       expect.objectContaining({ dteReferenceIds: ['F55T33'] })
@@ -139,6 +141,7 @@ describe('SubmitEnvioDteUseCase', () => {
         tenantId: 'tenant-submit',
         invoices: [invoice],
         envioDteXml: validEnvioDteXml,
+        beforeSend: vi.fn(),
         rutSender: Rut.of('15123456-9')
       })
     ).rejects.toThrow(FiscalValidationError);
@@ -157,11 +160,12 @@ describe('SubmitEnvioDteUseCase', () => {
         tenantId: 'tenant-submit',
         invoices: [invoice],
         envioDteXml: validEnvioDteXml,
+        beforeSend: vi.fn(),
         rutSender: Rut.of('15123456-9')
       })
     ).rejects.toThrow(FiscalValidationError);
 
-    expect(DteSigner.verify).toHaveBeenCalledWith(validEnvioDteXml, 'F55T33');
+    expect(DteSigner.verify).toHaveBeenCalledWith(dteFragment, 'F55T33');
     expect(mockAuthUseCase.execute).not.toHaveBeenCalled();
     expect(mockSiiGateway.sendDte).not.toHaveBeenCalled();
   });
@@ -176,6 +180,7 @@ describe('SubmitEnvioDteUseCase', () => {
         tenantId: 'tenant-submit',
         invoices: [invoice],
         envioDteXml: validEnvioDteXml,
+        beforeSend: vi.fn(),
         rutSender: Rut.of('15123456-9')
       })
     ).rejects.toThrow(FiscalValidationError);
@@ -193,6 +198,7 @@ describe('SubmitEnvioDteUseCase', () => {
         tenantId: 'tenant-submit',
         invoices: [invoice],
         envioDteXml: '<EnvioDTE><SetDTE></SetDTE></EnvioDTE>',
+        beforeSend: vi.fn(),
         rutSender: Rut.of('15123456-9')
       })
     ).rejects.toThrow(FiscalValidationError);
@@ -210,12 +216,13 @@ describe('SubmitEnvioDteUseCase', () => {
         tenantId: 'otro-tenant',
         invoices: [invoice],
         envioDteXml: validEnvioDteXml,
+        beforeSend: vi.fn(),
         rutSender: Rut.of('15123456-9')
       })
     ).rejects.toThrow(TenantMismatchError);
   });
 
-  it('debe rechazar facturas que no estén en estado SIGNED o PERSISTED', async () => {
+  it('debe rechazar facturas que no estén en estado PERSISTED', async () => {
     const useCase = new SubmitEnvioDteUseCase(mockAuthUseCase, mockSiiGateway);
     const draftInvoice = Invoice.createDraft({
       tenantId: 'tenant-submit',
@@ -250,6 +257,7 @@ describe('SubmitEnvioDteUseCase', () => {
         tenantId: 'tenant-submit',
         invoices: [draftInvoice],
         envioDteXml: validEnvioDteXml,
+        beforeSend: vi.fn(),
         rutSender: Rut.of('15123456-9')
       })
     ).rejects.toThrow(FiscalValidationError);
@@ -268,6 +276,7 @@ describe('SubmitEnvioDteUseCase', () => {
         tenantId: 'tenant-submit',
         invoices: [invoice],
         envioDteXml: validEnvioDteXml,
+        beforeSend: vi.fn(),
         rutSender: Rut.of('15123456-9')
       })
     ).rejects.toThrow(SiiConnectionError);

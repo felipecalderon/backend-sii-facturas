@@ -34,6 +34,9 @@ export class InvoiceTotalsResponseDto {
 }
 
 export class IssueInvoiceResponseDto {
+  @ApiProperty({ description: 'Tipo de factura emitida', enum: [33, 34] })
+  tipoDte!: number;
+
   @ApiProperty({
     description: 'Folio fiscal correlativo asignado desde el CAF activo',
     example: 105

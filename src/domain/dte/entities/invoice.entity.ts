@@ -4,6 +4,7 @@ import { InvoiceItem } from './invoice-item.entity.js';
 import { InvoiceTotals } from '../values/invoice-totals.vo.js';
 import { TipoDte } from '../values/dte-type.vo.js';
 import { FiscalValidationError } from '../errors/fiscal-domain.error.js';
+import type { SiiEnvironment } from '../../sii/values/sii-domain.types.js';
 
 export enum InvoiceStatus {
   DRAFT = 'DRAFT',
@@ -20,7 +21,9 @@ export enum InvoiceStatus {
 }
 
 export interface CreateInvoiceDraftProps {
+  environment?: SiiEnvironment;
   tenantId: string;
+  tipoDte?: TipoDte;
   fechaEmision: Date;
   emisor: Issuer;
   receptor: Receiver;
@@ -29,7 +32,17 @@ export interface CreateInvoiceDraftProps {
   idempotencyKey?: string;
 }
 
+export interface CancellationReference {
+  readonly tpoDocRef: 33 | 34 | 61;
+  readonly folioRef: number;
+  readonly fchRef: string;
+  readonly codRef: 1;
+  readonly razonRef: string;
+}
+
 export interface InvoiceProps {
+  environment?: SiiEnvironment;
+  referencia?: CancellationReference;
   tenantId: string;
   tipoDte: TipoDte;
   folio?: number;
@@ -44,12 +57,18 @@ export interface InvoiceProps {
   dteXml?: string;
   signedDteXml?: string;
   envioDteXml?: string;
+  transmissionStage?: string;
+  updatedAt?: Date;
   trackId?: string;
   glosaRechazo?: string;
   observaciones?: string[];
 }
 
 export class Invoice {
+  public readonly environment?: SiiEnvironment;
+  public readonly transmissionStage?: string;
+  public readonly updatedAt?: Date;
+  public readonly referencia?: CancellationReference;
   public readonly tenantId: string;
   public readonly tipoDte: TipoDte;
   private _folio?: number;
@@ -69,6 +88,10 @@ export class Invoice {
   public readonly idempotencyKey?: string;
 
   private constructor(props: InvoiceProps) {
+    this.transmissionStage = props.transmissionStage;
+    this.updatedAt = props.updatedAt;
+    this.environment = props.environment;
+    this.referencia = props.referencia && Object.freeze({ ...props.referencia });
     this.tenantId = props.tenantId;
     this.tipoDte = props.tipoDte;
     this._folio = props.folio;
@@ -119,15 +142,13 @@ export class Invoice {
       );
     }
 
-    const calculatedTotals = InvoiceTotals.calculateFromItems(
-      props.items,
-      props.tasaIva ?? 19,
-      props.items[0].precioUnitario.currency
-    );
+    const tipoDte = props.tipoDte ?? TipoDte.facturaElectronica();
+    const calculatedTotals = InvoiceTotals.forInvoice(tipoDte, props.items, props.tasaIva);
 
     return new Invoice({
       tenantId: props.tenantId,
-      tipoDte: TipoDte.facturaElectronica(),
+      environment: props.environment,
+      tipoDte,
       fechaEmision: props.fechaEmision,
       emisor: props.emisor,
       receptor: props.receptor,
@@ -135,6 +156,49 @@ export class Invoice {
       totales: calculatedTotals,
       estado: InvoiceStatus.DRAFT,
       idempotencyKey: props.idempotencyKey
+    });
+  }
+
+  public static createCancellation(
+    original: Invoice,
+    environment: SiiEnvironment,
+    idempotencyKey: string,
+    fchRef: string,
+    razonRef: string
+  ): Invoice {
+    const tipo = original.tipoDte.code;
+    if ((tipo !== 33 && tipo !== 34 && tipo !== 61) || !original.folio ||
+        original.estado !== InvoiceStatus.ACCEPTED) {
+      throw new FiscalValidationError('Solo se pueden anular documentos 33, 34 o 61 aceptados por el SII');
+    }
+    if (original.environment && original.environment !== environment) {
+      throw new FiscalValidationError('La factura pertenece a otro ambiente');
+    }
+    if (!idempotencyKey.trim() || !razonRef.trim() || razonRef.length > 90 ||
+        !/^\d{4}-\d{2}-\d{2}$/.test(fchRef)) {
+      throw new FiscalValidationError('Clave de idempotencia o referencia de anulación inválida');
+    }
+    if (tipo === 34 || (tipo === 61 && original.items.every(item => item.esExento))) {
+      original.totales.validateExempt(original.items);
+    }
+    return new Invoice({
+      tenantId: original.tenantId,
+      environment,
+      tipoDte: TipoDte.of(tipo === 61 ? 56 : 61),
+      fechaEmision: new Date(),
+      emisor: original.emisor,
+      receptor: original.receptor,
+      items: [...original.items],
+      totales: original.totales,
+      estado: InvoiceStatus.DRAFT,
+      idempotencyKey,
+      referencia: {
+        tpoDocRef: tipo,
+        folioRef: original.folio,
+        fchRef,
+        codRef: 1,
+        razonRef: razonRef.trim()
+      }
     });
   }
 

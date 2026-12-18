@@ -35,6 +35,7 @@ import { BuildDteXmlUseCase } from '../src/application/use-cases/build-dte-xml.u
 import { SignDteUseCase } from '../src/application/use-cases/sign-dte.use-case.js';
 import { CreateEnvioDteUseCase } from '../src/application/use-cases/create-envio-dte.use-case.js';
 import { IssueInvoiceUseCase } from '../src/application/use-cases/issue-invoice.use-case.js';
+import { CancelInvoiceUseCase } from '../src/application/use-cases/cancel-invoice.use-case.js';
 import { SiiTokenCache } from '../src/infrastructure/sii/sii-token-cache.js';
 import { EncryptionService } from '../src/infrastructure/security/encryption.service.js';
 
@@ -50,6 +51,8 @@ describe('NestJS Modules & Dependency Injection (M7)', () => {
       .overrideProvider(getModelToken('Caf'))
       .useValue({})
       .overrideProvider(getModelToken('Invoice'))
+      .useValue({})
+      .overrideProvider(getModelToken('InvoiceCancellation'))
       .useValue({})
       .overrideProvider(getModelToken('Issuer'))
       .useValue({})
@@ -152,6 +155,10 @@ describe('NestJS Modules & Dependency Injection (M7)', () => {
   });
 
   describe('DteModule', () => {
+    it('resuelve el motor compartido y el registro de anulación de facturas', () => {
+      expect(moduleRef.get(CancelInvoiceUseCase)).toBeInstanceOf(CancelInvoiceUseCase);
+    });
+
     it('debe resolver INVOICE_REPOSITORY_TOKEN', () => {
       const repo = moduleRef.get<InvoiceRepository>(INVOICE_REPOSITORY_TOKEN);
       expect(repo).toBeDefined();

@@ -1,4 +1,6 @@
 import mongoose, { Schema, type Document, type Model, model } from 'mongoose';
+import type { CancellationReference } from '../../../../domain/dte/entities/invoice.entity.js';
+import type { SiiEnvironment } from '../../../../domain/sii/values/sii-domain.types.js';
 const { models } = mongoose;
 
 export interface InvoiceItemSubdocument {
@@ -23,6 +25,8 @@ export interface InvoiceIssuerSubdocument {
   ciudad?: string;
   correo?: string;
   telefono?: string;
+  fchResol?: string;
+  nroResol?: number;
 }
 
 export interface InvoiceReceiverSubdocument {
@@ -46,6 +50,8 @@ export interface InvoiceTotalsSubdocument {
 }
 
 export interface InvoiceDocument extends Document {
+  environment?: SiiEnvironment;
+  referencia?: CancellationReference;
   tenantId: string;
   tipoDte: number;
   folio?: number;
@@ -60,6 +66,18 @@ export interface InvoiceDocument extends Document {
   dteXml?: string;
   signedDteXml?: string;
   envioDteXml?: string;
+  transmission?: {
+    attemptId: string;
+    stage: string;
+    claimedAt: Date;
+    readyAt?: Date;
+    startedAt?: Date;
+    finishedAt?: Date;
+    requiresReconciliation: boolean;
+    diagnosticXml?: string;
+    rawResponse?: string;
+    reason?: string;
+  };
   trackId?: string;
   glosaRechazo?: string;
   observaciones?: string[];
@@ -71,6 +89,17 @@ export const InvoiceSchema = new Schema<InvoiceDocument>(
   {
     tenantId: { type: String, required: true, index: true },
     tipoDte: { type: Number, required: true, index: true },
+    environment: { type: String, enum: ['CERTIFICATION', 'PRODUCTION'] },
+    referencia: {
+      type: new Schema<CancellationReference>({
+        tpoDocRef: { type: Number, enum: [33, 34, 61], required: true },
+        folioRef: { type: Number, required: true },
+        fchRef: { type: String, required: true },
+        codRef: { type: Number, enum: [1], required: true },
+        razonRef: { type: String, required: true, maxlength: 90 }
+      }, { _id: false }),
+      required: false
+    },
     folio: { type: Number, required: false },
     fechaEmision: { type: Date, required: true },
     emisor: {
@@ -82,7 +111,9 @@ export const InvoiceSchema = new Schema<InvoiceDocument>(
       comuna: { type: String, required: true },
       ciudad: { type: String, required: false },
       correo: { type: String, required: false },
-      telefono: { type: String, required: false }
+      telefono: { type: String, required: false },
+      fchResol: { type: String, required: false },
+      nroResol: { type: Number, required: false }
     },
     receptor: {
       rut: { type: String, required: true },
@@ -121,6 +152,22 @@ export const InvoiceSchema = new Schema<InvoiceDocument>(
     dteXml: { type: String, required: false },
     signedDteXml: { type: String, required: false },
     envioDteXml: { type: String, required: false },
+    transmission: {
+      type: new Schema({
+        attemptId: { type: String, required: true },
+        stage: { type: String, required: true,
+          enum: ['PREPARING', 'READY', 'SENDING', 'SUBMITTED', 'UNCERTAIN'] },
+        claimedAt: { type: Date, required: true },
+        readyAt: Date,
+        startedAt: Date,
+        finishedAt: Date,
+        requiresReconciliation: { type: Boolean, required: true },
+        diagnosticXml: String,
+        rawResponse: String,
+        reason: String
+      }, { _id: false }),
+      required: false
+    },
     trackId: { type: String, required: false },
     glosaRechazo: { type: String, required: false },
     observaciones: { type: [String], required: false }

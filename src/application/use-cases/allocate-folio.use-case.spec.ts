@@ -82,7 +82,9 @@ describe('AllocateFolioUseCase', () => {
     expect(result.invoice?.estado).toBe(InvoiceStatus.FOLIO_ASSIGNED);
     expect(mockRepository.allocateNextFolio).toHaveBeenCalledWith(
       'tenant-123',
-      expect.objectContaining({ code: 33 })
+      expect.objectContaining({ code: 33 }),
+      'CERTIFICATION',
+      '76123456-0'
     );
   });
 

@@ -68,17 +68,22 @@ describe('TedSigner', () => {
   it('debe construir y firmar el TED con RSA-SHA1 y permitir su verificación criptográfica', () => {
     const invoice = createTestInvoice();
     const caf = createTestCaf();
-    const timestamp = new Date('2026-09-03T12:00:00');
+    const timestamp = new Date('2026-09-03T16:00:00Z');
 
     const ted = TedSigner.generateAndSign(invoice, caf, timestamp);
 
     expect(ted.rawXml).toContain('<TED version="1.0">');
     expect(ted.rawXml).toContain('<FRMT algoritmo="SHA1withRSA">');
     expect(ted.tsted).toBe('2026-09-03T12:00:00');
+    const frmt = ted.rawXml.match(/<FRMT\b[^>]*>([^<]+)<\/FRMT>/)?.[1];
+    expect(frmt?.trim().split('\n').map((line) => line.length)).toEqual([76, 76, 20]);
 
     // Verificar que la firma es matemáticamente válida con la clave pública RSA
     const isValid = TedSigner.verify(ted.rawXml, publicKey);
     expect(isValid).toBe(true);
+    const withNamespace = ted.rawXml.replace('<DD>', '<DD xmlns="http://www.sii.cl/SiiDte">');
+    expect(TedSigner.verify(withNamespace, publicKey)).toBe(true);
+    expect(TedSigner.verify(withNamespace.replace('<RSR>', '<RSR> '), publicKey)).toBe(false);
   });
 
   it('debe detectar alteraciones en el contenido del nodo <DD> como firma inválida', () => {

@@ -63,8 +63,8 @@ export class IssuerResponseDto {
 
   @ApiPropertyOptional({
     description:
-      'Fecha (AAAA-MM-DD) de la resolución de autorización del emisor (2014-08-22 en Certificación)',
-    example: '2014-08-22'
+      'Fecha (AAAA-MM-DD) de la resolución registrada para la empresa en el ambiente SII de destino',
+    example: '2025-04-10'
   })
   fchResol?: string;
 

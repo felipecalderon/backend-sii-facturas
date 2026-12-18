@@ -14,7 +14,7 @@ import { TedSigner } from '../crypto/ted-signer.js';
 import { FiscalValidationError } from '../../domain/dte/errors/fiscal-domain.error.js';
 
 describe('DteXmlRenderer', () => {
-  const { privateKey } = crypto.generateKeyPairSync('rsa', {
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', {
     modulusLength: 1024,
     privateKeyEncoding: { type: 'pkcs1', format: 'pem' },
     publicKeyEncoding: { type: 'spki', format: 'pem' }
@@ -83,6 +83,26 @@ describe('DteXmlRenderer', () => {
 
     return inv;
   };
+
+  it('conserva una firma de timbre válida al serializar el DTE en ISO-8859-1', () => {
+    const invoice = createStampedInvoice(`Cajón de 12" O'Connor & Cía.`);
+    const xml = DteXmlRenderer.render(invoice);
+    const dd = xml.match(/<DD>[\s\S]*?<\/DD>/)?.[0];
+    const frmt = xml.match(/<FRMT\b[^>]*>([^<]+)<\/FRMT>/)?.[1];
+
+    expect(xml).toContain(invoice.tedXml);
+    expect(dd).toContain('Cajón de 12&quot; O&apos;Connor &amp; Cía.');
+    if (!dd || !frmt) throw new Error('El DTE no contiene un timbre firmado');
+
+    expect(
+      crypto.verify(
+        'RSA-SHA1',
+        Buffer.from(dd.replace(/>\s+</g, '><'), 'latin1'),
+        publicKey,
+        Buffer.from(frmt, 'base64')
+      )
+    ).toBe(true);
+  });
 
   it('debe serializar el XML completo del DTE cumpliendo la estructura canónica y los namespaces oficiales', () => {
     const invoice = createStampedInvoice();

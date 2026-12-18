@@ -3,10 +3,14 @@ import { TipoDte } from '../../domain/dte/values/dte-type.vo.js';
 import { Caf } from '../../domain/folio/entities/caf.entity.js';
 import { Invoice } from '../../domain/dte/entities/invoice.entity.js';
 import { TenantMismatchError } from '../../domain/folio/errors/folio-domain.error.js';
+import { FiscalValidationError } from '../../domain/dte/errors/fiscal-domain.error.js';
+import { configuredCafEnvironment } from '../../domain/folio/caf-environment.js';
+import type { SiiEnvironment } from '../../domain/sii/values/sii-domain.types.js';
 
 export interface AllocateFolioDto {
   tenantId: string;
   tipoDte: number;
+  environment?: SiiEnvironment;
   invoice?: Invoice;
 }
 
@@ -27,9 +31,14 @@ export class AllocateFolioUseCase {
     }
 
     const tipoDteVo = TipoDte.of(dto.tipoDte);
+    if (dto.invoice && dto.invoice.tipoDte.code !== tipoDteVo.code) {
+      throw new FiscalValidationError('El tipo de DTE solicitado difiere del tipo de la factura');
+    }
     const { folio, caf } = await this.folioRepository.allocateNextFolio(
       dto.tenantId,
-      tipoDteVo
+      tipoDteVo,
+      dto.environment ?? configuredCafEnvironment(),
+      dto.invoice?.emisor.rut.toCanonical()
     );
 
     if (dto.invoice) {

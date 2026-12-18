@@ -10,7 +10,7 @@
 
 - **No ejecutar build.**
 - **No ejecutar lint.**
-- **No ejecutar tests.** Se pueden crear o modificar tests, pero serán ejecutados manualmente por el desarrollador.
+- **Se permite crear, modificar y ejecutar pruebas automatizadas** sin pedir confirmación para cada ejecución.
 - **No instalar, actualizar, eliminar ni introducir dependencias.**
 - **No acceder a Internet ni consultar documentación externa.**
 - **No asumir información faltante.** Detenerse y preguntar al desarrollador cuando sea necesario.
@@ -37,14 +37,13 @@ No asumir reglas de negocio, contratos de API, decisiones arquitectónicas ni co
 
 ## Validación
 
-Validar los cambios únicamente mediante inspección del código y razonamiento.
+Validar los cambios mediante inspección del código y ejecución de las pruebas pertinentes. Usar `npm test` para las pruebas unitarias y de regresión. Las pruebas de integración y E2E deben usar recursos de prueba aislados, sin enviar documentos al SII, consumir folios reales ni modificar datos de trabajo.
 
 Nunca ejecutar:
 
 - build
 - lint
-- tests
 - instalación de dependencias
 - comandos con efectos secundarios relevantes
 
-Al finalizar, informar brevemente los archivos modificados y los tests creados o modificados.
+Al finalizar, informar brevemente los archivos modificados, las pruebas creadas o modificadas, los resultados y cualquier prueba pendiente con su motivo.

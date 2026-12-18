@@ -1,6 +1,13 @@
 import { Module, forwardRef } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
 import { InvoiceSchema } from '../../infrastructure/persistence/mongo/schemas/invoice.schema.js';
+import { CancellationSchema } from '../../infrastructure/persistence/mongo/schemas/cancellation.schema.js';
+import { MongoCancellationRepository } from '../../infrastructure/persistence/mongo/mongo-cancellation.repository.js';
+import {
+  CANCELLATION_REPOSITORY_TOKEN, type CancellationRepository
+} from '../../domain/dte/ports/cancellation.repository.js';
+import { CancelInvoiceUseCase } from '../../application/use-cases/cancel-invoice.use-case.js';
+import { CancellationsController } from './cancellations.controller.js';
 import { IssuerSchema } from '../../infrastructure/persistence/mongo/schemas/issuer.schema.js';
 import { CertificateModule } from '../certificate/certificate.module.js';
 import { FolioModule } from '../folio/folio.module.js';
@@ -15,7 +22,8 @@ import {
 } from '../../domain/folio/ports/folio.repository.js';
 import {
   INVOICE_REPOSITORY_TOKEN,
-  InvoiceRepository
+  InvoiceRepository,
+  TransmissionRepository
 } from '../../domain/dte/ports/invoice.repository.js';
 import { ISSUER_REPOSITORY_TOKEN } from '../../domain/dte/ports/issuer.repository.js';
 import { MongoInvoiceRepository } from '../../infrastructure/persistence/mongo/mongo-invoice.repository.js';
@@ -34,14 +42,25 @@ import { TenantsController } from './tenants.controller.js';
   imports: [
     MongooseModule.forFeature([
       { name: 'Invoice', schema: InvoiceSchema },
+      { name: 'InvoiceCancellation', schema: CancellationSchema },
       { name: 'Issuer', schema: IssuerSchema }
     ]),
     CertificateModule,
     FolioModule,
     forwardRef(() => SiiModule)
   ],
-  controllers: [InvoicesController, TenantsController],
+  controllers: [InvoicesController, TenantsController, CancellationsController],
   providers: [
+    {
+      provide: CANCELLATION_REPOSITORY_TOKEN,
+      useClass: MongoCancellationRepository
+    },
+    {
+      provide: CancelInvoiceUseCase,
+      useFactory: (invoices: InvoiceRepository, cancellations: CancellationRepository, issuer: IssueInvoiceUseCase) =>
+        new CancelInvoiceUseCase(invoices, cancellations, issuer),
+      inject: [INVOICE_REPOSITORY_TOKEN, CANCELLATION_REPOSITORY_TOKEN, IssueInvoiceUseCase]
+    },
     {
       provide: INVOICE_REPOSITORY_TOKEN,
       useClass: MongoInvoiceRepository
@@ -75,7 +94,7 @@ import { TenantsController } from './tenants.controller.js';
       useFactory: (
         folioRepo: FolioRepository,
         certRepo: CertificateRepository,
-        invRepo: InvoiceRepository,
+        invRepo: TransmissionRepository,
         stampInvoiceUseCase: StampInvoiceUseCase,
         buildDteXmlUseCase: BuildDteXmlUseCase,
         signDteUseCase: SignDteUseCase,

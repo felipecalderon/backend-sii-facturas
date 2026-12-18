@@ -11,7 +11,7 @@ export interface ParsedCafData {
   fechaAutorizacion: Date;
   clavePrivadaPem: string;
   cafXml: string;
-  idClave?: number;
+  idClave: number;
 }
 
 export class CafXmlParser {
@@ -59,7 +59,10 @@ export class CafXmlParser {
         'No se encontró el tipo de DTE <TD> en el CAF'
       );
     }
-    const tipoDte = TipoDte.of(parseInt(tdMatch[1].trim(), 10));
+    if (!/^\d+$/.test(tdMatch[1].trim()) || (cafXml.match(/<TD>/gi) ?? []).length !== 1) {
+      throw new InvalidCafXmlError('El CAF requiere un único tipo de documento numérico');
+    }
+    const tipoDte = TipoDte.of(Number(tdMatch[1].trim()));
 
     const dMatch = cafXml.match(/<D>([\s\S]*?)<\/D>/i);
     const hMatch = cafXml.match(/<H>([\s\S]*?)<\/H>/i);
@@ -100,8 +103,11 @@ export class CafXmlParser {
       );
     }
 
-    const idkMatch = cafXml.match(/<IDK>([\s\S]*?)<\/IDK>/i);
-    const idClave = idkMatch ? parseInt(idkMatch[1].trim(), 10) : undefined;
+    const idkMatch = cafXml.match(/<IDK>\s*(\d+)\s*<\/IDK>/);
+    if (!idkMatch || (cafXml.match(/<IDK>/gi) ?? []).length !== 1) {
+      throw new InvalidCafXmlError('El CAF requiere un único IDK numérico');
+    }
+    const idClave = Number(idkMatch[1]);
 
     return {
       rutEmisor,

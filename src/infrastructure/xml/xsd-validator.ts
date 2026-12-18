@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { validateXML } from 'xmllint-wasm';
+import { findXmlFragments, readXmlAttribute } from './xml-fragments.js';
 
 export interface XsdValidationResult {
   isValid: boolean;
@@ -22,6 +23,25 @@ export class XsdValidator {
       fileName: 'DTE_v10.xsd',
       contents: XsdValidator.dteXsdContent!
     });
+  }
+
+  public static async validateSignedDte(signedDteXml: string): Promise<XsdValidationResult> {
+    try {
+      const [root] = findXmlFragments(signedDteXml, 'DTE');
+      if (!root || !/^<DTE(?=[\s/>])/.test(root.openingTag) ||
+          readXmlAttribute(root.openingTag, 'xmlns') !== undefined) {
+        return XsdValidator.validateDte(signedDteXml);
+      }
+
+      // DTE_v10.xsd exige el namespace SII. Esta copia solo existe dentro
+      // de la validación formal y nunca se usa para verificar la firma.
+      const endOfName = root.start + '<DTE'.length;
+      const schemaView = signedDteXml.slice(0, endOfName) +
+        ' xmlns="http://www.sii.cl/SiiDte"' + signedDteXml.slice(endOfName);
+      return XsdValidator.validateDte(schemaView);
+    } catch (error) {
+      return { isValid: false, errors: [(error as Error).message] };
+    }
   }
 
   public static async validateEnvioDte(

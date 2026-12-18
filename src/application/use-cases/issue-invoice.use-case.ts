@@ -7,19 +7,24 @@ import { Receiver } from '../../domain/dte/entities/receiver.entity.js';
 import { InvoiceItem } from '../../domain/dte/entities/invoice-item.entity.js';
 import { FolioRepository } from '../../domain/folio/ports/folio.repository.js';
 import { CertificateRepository } from '../../domain/certificate/ports/certificate.repository.js';
-import { InvoiceRepository } from '../../domain/dte/ports/invoice.repository.js';
+import { TransmissionRepository } from '../../domain/dte/ports/invoice.repository.js';
 import { StampInvoiceUseCase } from './stamp-invoice.use-case.js';
 import { BuildDteXmlUseCase } from './build-dte-xml.use-case.js';
 import { SignDteUseCase } from './sign-dte.use-case.js';
 import { CreateEnvioDteUseCase } from './create-envio-dte.use-case.js';
 import { SubmitEnvioDteUseCase } from './submit-envio-dte.use-case.js';
 import { SiiEnvironment } from '../../domain/sii/values/sii-domain.types.js';
+import { resolveCaratulaResolucion } from '../../domain/sii/values/certification-caratula.js';
 import { NoActiveCertificateError } from '../../domain/certificate/errors/certificate-domain.error.js';
 import { FiscalValidationError } from '../../domain/dte/errors/fiscal-domain.error.js';
-import { SiiConnectionError } from '../../domain/sii/errors/sii-domain.error.js';
+import { TransmitPersistedInvoice } from './transmit-persisted-invoice.js';
+import { verifySignedNote } from '../../infrastructure/xml/signed-dte-query-data.js';
+import { TipoDte } from '../../domain/dte/values/dte-type.vo.js';
+import { configuredCafEnvironment } from '../../domain/folio/caf-environment.js';
 
 export interface IssueInvoiceDto {
   tenantId: string;
+  tipoDte?: number;
   fechaEmision?: Date;
   emisor: Issuer;
   receptor: Receiver;
@@ -42,7 +47,7 @@ export class IssueInvoiceUseCase {
   constructor(
     private readonly folioRepository: FolioRepository,
     private readonly certificateRepository: CertificateRepository,
-    private readonly invoiceRepository: InvoiceRepository,
+    private readonly invoiceRepository: TransmissionRepository,
     private readonly stampInvoiceUseCase: StampInvoiceUseCase,
     private readonly buildDteXmlUseCase: BuildDteXmlUseCase,
     private readonly signDteUseCase: SignDteUseCase,
@@ -57,15 +62,19 @@ export class IssueInvoiceUseCase {
       );
     }
 
-    const fchResol = dto.emisor.fchResol;
-    const nroResol = dto.emisor.nroResol;
-    if (fchResol === undefined || nroResol === undefined) {
-      throw new FiscalValidationError(
-        'El emisor debe tener configurados fchResol y nroResol (resolución de autorización de facturación electrónica) antes de emitir. Configúrelos vía PUT /tenants/issuer.'
-      );
+    const env = dto.environment ?? configuredCafEnvironment();
+    const tipoDte = TipoDte.of(dto.tipoDte ?? 33);
+    if (!tipoDte.isFacturaElectronica() && !tipoDte.isFacturaExenta()) {
+      throw new FiscalValidationError('La emisión de facturas admite únicamente DTE 33 y 34');
     }
 
-    const env = dto.environment ?? 'CERTIFICATION';
+    // Validar la resolución antes de asignar folio. En certificación se usa
+    // la fecha de la empresa configurada en el emisor y nroResol=0;
+    // en producción se exigen la fecha y el número configurados.
+    const { fchResol, nroResol } = resolveCaratulaResolucion(
+      env,
+      dto.emisor
+    );
 
     // 1. Control de idempotencia
     if (dto.idempotencyKey && dto.idempotencyKey.trim().length > 0) {
@@ -75,44 +84,25 @@ export class IssueInvoiceUseCase {
       );
 
       if (existing) {
-        // Si ya fue enviada o procesada, retornar el resultado sin consumir nuevo folio ni reenviar
-        const terminalOrSubmittedStates: InvoiceStatus[] = [
-          InvoiceStatus.SUBMITTED,
-          InvoiceStatus.ACCEPTED,
-          InvoiceStatus.OBSERVED,
-          InvoiceStatus.REJECTED
-        ];
-
-        if (terminalOrSubmittedStates.includes(existing.estado)) {
-          return {
-            invoice: existing,
-            folio: existing.folio!,
-            trackId: existing.trackId ?? '',
-            estado: existing.estado,
-            isDuplicate: true
-          };
+        if (existing.tipoDte.code !== tipoDte.code) {
+          throw new FiscalValidationError('La Idempotency-Key ya corresponde a otro tipo de DTE');
         }
-
-        // Si quedó en PERSISTED o UNKNOWN por falla previa, reintentar transmisión sin consumir otro folio
-        if (
-          existing.estado === InvoiceStatus.PERSISTED ||
-          existing.estado === InvoiceStatus.UNKNOWN
-        ) {
-          return this.transmitInvoice(
-            existing,
-            dto,
-            env,
-            true,
-            fchResol,
-            nroResol
-          );
+        // Una repetición solo consulta. Ningún estado habilita otro envío automático.
+        if (existing.environment && existing.environment !== env) {
+          throw new FiscalValidationError('La clave pertenece a otro ambiente');
         }
+        return {
+          invoice: existing, folio: existing.folio!, trackId: existing.trackId ?? '',
+          estado: existing.estado, isDuplicate: true
+        };
       }
     }
 
     // 2. Crear borrador del DTE
     const invoice = Invoice.createDraft({
       tenantId: dto.tenantId,
+      environment: env,
+      tipoDte,
       fechaEmision: dto.fechaEmision ?? new Date(),
       emisor: dto.emisor,
       receptor: dto.receptor,
@@ -121,10 +111,38 @@ export class IssueInvoiceUseCase {
       idempotencyKey: dto.idempotencyKey?.trim()
     });
 
+    return this.issueDraft(invoice, dto, env, fchResol, nroResol);
+  }
+
+  // Exclusivo del caso de uso de anulación, después de la reserva idempotente.
+  public async issueCancellation(invoice: Invoice): Promise<IssueInvoiceResult> {
+    const env = configuredCafEnvironment();
+    if (!invoice.tipoDte.canCancel(invoice.referencia?.tpoDocRef) || invoice.referencia?.codRef !== 1 ||
+        (invoice.tipoDte.code === 56 && env !== 'CERTIFICATION') ||
+        invoice.environment !== env || invoice.estado !== InvoiceStatus.DRAFT) {
+      throw new FiscalValidationError('Borrador de anulación inválido para este ambiente');
+    }
+    const { fchResol, nroResol } = resolveCaratulaResolucion(env, invoice.emisor);
+    if (!await this.certificateRepository.findActiveCertificate(invoice.tenantId)) {
+      throw new NoActiveCertificateError(invoice.tenantId);
+    }
+    return this.issueDraft(invoice, { tenantId: invoice.tenantId, validateXsd: true },
+      env, fchResol, nroResol);
+  }
+
+  private async issueDraft(
+    invoice: Invoice,
+    dto: Pick<IssueInvoiceDto, 'tenantId' | 'validateXsd'>,
+    env: SiiEnvironment,
+    fchResol: string,
+    nroResol: number
+  ): Promise<IssueInvoiceResult> {
     // 3. Asignar folio atómicamente desde el CAF activo
     const allocation = await this.folioRepository.allocateNextFolio(
       dto.tenantId,
-      invoice.tipoDte
+      invoice.tipoDte,
+      env,
+      invoice.emisor.rut.toCanonical()
     );
     invoice.assignFolio(allocation.folio);
 
@@ -132,7 +150,8 @@ export class IssueInvoiceUseCase {
     await this.stampInvoiceUseCase.execute({
       tenantId: dto.tenantId,
       invoice,
-      caf: allocation.caf
+      caf: allocation.caf,
+      environment: env
     });
 
     // 5. Generar XML canónico del DTE y validar contra XSD
@@ -148,75 +167,17 @@ export class IssueInvoiceUseCase {
       invoice
     });
 
+    if (invoice.tipoDte.code === 56) {
+      await verifySignedNote(invoice.signedDteXml!, allocation.folio, 56);
+    }
+
     // 7. Principio Fiscal No Negociable #4: Persistencia antes de transmisión
     invoice.markPersisted();
     await this.invoiceRepository.save(invoice);
 
-    // 8. Transmitir el documento al SII
-    return this.transmitInvoice(invoice, dto, env, false, fchResol, nroResol);
-  }
-
-  private async transmitInvoice(
-    invoice: Invoice,
-    dto: IssueInvoiceDto,
-    env: SiiEnvironment,
-    isDuplicate: boolean,
-    fchResol: string,
-    nroResol: number
-  ): Promise<IssueInvoiceResult> {
-    // El RUT remitente del EnvioDTE siempre es el titular del certificado activo
-    const activeCert = await this.certificateRepository.findActiveCertificate(
-      dto.tenantId
-    );
-    if (!activeCert) {
-      throw new NoActiveCertificateError(dto.tenantId);
-    }
-    const rutSender = activeCert.rutTitular;
-
-    // Generar y firmar el sobre EnvioDTE
-    const envio = await this.createEnvioDteUseCase.execute({
-      tenantId: dto.tenantId,
-      invoices: [invoice],
-      rutEnvia: rutSender.toCanonical(),
-      fchResol,
-      nroResol,
-      validateXsd: dto.validateXsd
-    });
-
-    // El sobre firmado es el XML que efectivamente viaja al SII: se adjunta antes de transmitir
-    invoice.attachEnvioDte(envio.envioDteXml);
-
-    // Transmitir al SII
-    try {
-      const submitResult = await this.submitEnvioDteUseCase.execute({
-        tenantId: dto.tenantId,
-        invoices: [invoice],
-        envioDteXml: envio.envioDteXml,
-        rutSender,
-        environment: env
-      });
-
-      // Actualizar estado en persistencia a SUBMITTED con el trackId
-      await this.invoiceRepository.save(invoice);
-
-      return {
-        invoice,
-        folio: invoice.folio!,
-        trackId: submitResult.trackId,
-        estado: invoice.estado,
-        isDuplicate
-      };
-    } catch (err: unknown) {
-      // Si ocurrió una falla de conexión / timeout, asegurar que la factura transicione a UNKNOWN
-      if (
-        err instanceof SiiConnectionError &&
-        invoice.estado !== InvoiceStatus.UNKNOWN
-      ) {
-        invoice.markUnknown(err.message);
-      }
-      // Persistimos el estado UNKNOWN para permitir recuperación sin doble asignación de folio
-      await this.invoiceRepository.save(invoice);
-      throw err;
-    }
+    return new TransmitPersistedInvoice(
+      this.invoiceRepository, this.certificateRepository,
+      this.createEnvioDteUseCase, this.submitEnvioDteUseCase
+    ).execute(invoice, { fchResol, nroResol });
   }
 }

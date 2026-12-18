@@ -6,8 +6,9 @@ import { InvoiceItem } from './invoice-item.entity.js';
 import { Rut } from '../../shared/rut.vo.js';
 import { Money } from '../../shared/money.vo.js';
 import { FiscalValidationError } from '../errors/fiscal-domain.error.js';
+import { TipoDte } from '../values/dte-type.vo.js';
 
-describe('Invoice Aggregate Root (Factura 33)', () => {
+describe('Invoice Aggregate Root (Facturas 33 y 34)', () => {
   const createValidIssuer = (): Issuer =>
     Issuer.create({
       rut: Rut.of('76123456-0'),
@@ -95,6 +96,36 @@ describe('Invoice Aggregate Root (Factura 33)', () => {
     expect(invoice.totales.getExentoClp()).toBe(5000);
     expect(invoice.totales.getIvaClp()).toBe(1900); // 10.000 * 0.19 = 1.900
     expect(invoice.totales.getTotalClp()).toBe(16900); // 10.000 + 5.000 + 1.900
+  });
+
+  it('suma las líneas exentas redondeadas con descuentos sin generar IVA en el 34', () => {
+    const invoice = Invoice.createDraft({
+      tenantId: 'tenant-123',
+      tipoDte: TipoDte.of(34),
+      fechaEmision: new Date('2026-09-03T12:00:00Z'),
+      emisor: createValidIssuer(),
+      receptor: createValidReceiver(),
+      tasaIva: 0,
+      items: [
+        InvoiceItem.create({
+          linea: 1, nombre: 'Servicio A', cantidad: Money.fromDecimal('2.5'),
+          precioUnitario: Money.fromInteger(1000), esExento: true, descuentoPct: 10
+        }),
+        InvoiceItem.create({
+          linea: 2, nombre: 'Servicio B', cantidad: Money.fromInteger(1),
+          precioUnitario: Money.fromDecimal('500.50'), esExento: true,
+          descuentoMonto: Money.fromInteger(100)
+        })
+      ]
+    });
+    expect(invoice.tipoDte.code).toBe(34);
+    expect(invoice.totales.getNetoClp()).toBe(0);
+    expect(invoice.totales.tasaIva).toBe(0);
+    expect(invoice.totales.getIvaClp()).toBe(0);
+    expect(invoice.totales.getExentoClp()).toBe(2651);
+    expect(invoice.totales.getTotalClp()).toBe(2651);
+    expect(() => invoice.totales.validateExempt(invoice.items.slice(0, 1)))
+      .toThrow('MntExe');
   });
 
   it('debe permitir asignar folio únicamente si está en estado DRAFT', () => {

@@ -9,7 +9,6 @@ import { Rut } from '../../domain/shared/rut.vo.js';
 import { TenantMismatchError } from '../../domain/folio/errors/folio-domain.error.js';
 import { FiscalValidationError } from '../../domain/dte/errors/fiscal-domain.error.js';
 import { SiiConnectionError } from '../../domain/sii/errors/sii-domain.error.js';
-import { DteSigner } from '../../infrastructure/crypto/dte-signer.js';
 import { EnvioDteBuilder } from '../../infrastructure/xml/envio-dte-builder.js';
 import { XsdValidator } from '../../infrastructure/xml/xsd-validator.js';
 
@@ -18,11 +17,13 @@ export interface SubmitEnvioDteDto {
   invoices: Invoice[];
   envioDteXml: string;
   rutSender: Rut;
+  beforeSend: () => Promise<void>;
   environment?: SiiEnvironment;
 }
 
 export interface SubmitEnvioDteResult {
   trackId: string;
+  rawResponse?: string;
   environment: SiiEnvironment;
   invoices: Invoice[];
 }
@@ -50,13 +51,9 @@ export class SubmitEnvioDteUseCase {
       if (inv.tenantId !== dto.tenantId) {
         throw new TenantMismatchError(dto.tenantId, inv.tenantId);
       }
-      if (
-        inv.estado !== InvoiceStatus.SIGNED &&
-        inv.estado !== InvoiceStatus.PERSISTED &&
-        inv.estado !== InvoiceStatus.UNKNOWN
-      ) {
+      if (inv.estado !== InvoiceStatus.PERSISTED || inv.trackId != null) {
         throw new FiscalValidationError(
-          `La factura Folio ${inv.folio} está en estado ${inv.estado}. Debe estar en SIGNED, PERSISTED o UNKNOWN para envío.`
+          `La factura Folio ${inv.folio} está en estado ${inv.estado}. Debe estar en PERSISTED sin Track ID.`
         );
       }
     }
@@ -69,15 +66,6 @@ export class SubmitEnvioDteUseCase {
       );
     }
 
-    const dteCount =
-      dto.envioDteXml.match(/<(?:[A-Za-z_][\w.-]*:)?DTE(?=[\s>])/g)?.length ??
-      0;
-    if (dteCount !== dto.invoices.length) {
-      throw new FiscalValidationError(
-        `El EnvioDTE contiene ${dteCount} DTE, pero se recibieron ${dto.invoices.length} facturas`
-      );
-    }
-
     const referenceIds = dto.invoices.map((invoice) => {
       const folio = invoice.folio;
       if (!folio || folio <= 0) {
@@ -87,24 +75,7 @@ export class SubmitEnvioDteUseCase {
       }
       return `F${folio}T${invoice.tipoDte.code}`;
     });
-    if (new Set(referenceIds).size !== referenceIds.length) {
-      throw new FiscalValidationError(
-        'El envío contiene facturas con referencias de Documento duplicadas'
-      );
-    }
-
-    for (const referenceId of referenceIds) {
-      if (!DteSigner.verify(dto.envioDteXml, referenceId)) {
-        throw new FiscalValidationError(
-          `El DTE con referencia ${referenceId} no tiene una firma XMLDSig válida`
-        );
-      }
-    }
-    if (!EnvioDteBuilder.verify(dto.envioDteXml)) {
-      throw new FiscalValidationError(
-        'La firma XMLDSig del SetDTE no es válida'
-      );
-    }
+    EnvioDteBuilder.validateSignatures(dto.envioDteXml, referenceIds);
 
     const firstInvoice = dto.invoices[0];
     const rutCompany = firstInvoice.emisor.rut;
@@ -117,6 +88,7 @@ export class SubmitEnvioDteUseCase {
     });
 
     // 2. Transmitir el EnvioDTE
+    await dto.beforeSend();
     try {
       const sendResult = await this.siiGateway.sendDte({
         env,
@@ -134,6 +106,7 @@ export class SubmitEnvioDteUseCase {
 
       return {
         trackId: sendResult.trackId,
+        rawResponse: sendResult.rawResponse,
         environment: env,
         invoices: dto.invoices
       };

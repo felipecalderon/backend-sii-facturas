@@ -64,7 +64,7 @@ export class InvoiceItemDto {
   precioUnitario!: number;
 
   @ApiPropertyOptional({
-    description: 'Indica si el ítem está exento de IVA (por defecto false)',
+    description: 'Indica exención de IVA. En DTE 34 cada línea requiere true.',
     example: false
   })
   @IsOptional()

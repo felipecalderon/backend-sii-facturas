@@ -54,6 +54,10 @@ export class QueryEnvioStatusUseCase {
         if (inv.tenantId !== dto.tenantId) {
           throw new TenantMismatchError(dto.tenantId, inv.tenantId);
         }
+        if (inv.tipoDte.isNote() &&
+            (inv.environment !== (dto.environment ?? 'CERTIFICATION') || inv.trackId !== dto.trackId)) {
+          throw new FiscalValidationError('El ambiente o Track ID no corresponde a la nota');
+        }
       }
     }
 
@@ -76,6 +80,10 @@ export class QueryEnvioStatusUseCase {
     // 3. Actualizar estado de las facturas si fueron provistas
     if (dto.invoices) {
       for (const inv of dto.invoices) {
+        if (inv.tipoDte.isNote() &&
+            (inv.estado === InvoiceStatus.ACCEPTED || inv.estado === InvoiceStatus.REJECTED)) {
+          continue;
+        }
         if (statusResult.status === 'EPR') {
           inv.markAccepted();
         } else if (statusResult.status === 'RECH') {

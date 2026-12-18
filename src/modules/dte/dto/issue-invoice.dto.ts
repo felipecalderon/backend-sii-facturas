@@ -18,6 +18,15 @@ import type { SiiEnvironment } from '../../../domain/sii/values/sii-domain.types
 
 export class IssueInvoiceDto {
   @ApiPropertyOptional({
+    description: '33 para factura afecta o mixta, 34 para factura no afecta o exenta',
+    enum: [33, 34],
+    default: 33
+  })
+  @IsOptional()
+  @IsIn([33, 34], { message: 'tipoDte debe ser 33 o 34' })
+  tipoDte?: number;
+
+  @ApiPropertyOptional({
     description:
       'Fecha contable de emisión de la factura en formato ISO-8601 (por defecto fecha actual)',
     example: '2026-09-07T12:00:00.000Z'
@@ -46,7 +55,7 @@ export class IssueInvoiceDto {
 
   @ApiPropertyOptional({
     description:
-      'Tasa del Impuesto al Valor Agregado en porcentaje (por defecto 19%)',
+      'Porcentaje de IVA. En DTE 33 se usa 19 por defecto. En DTE 34 omitir o indicar 0.',
     example: 19
   })
   @IsOptional()

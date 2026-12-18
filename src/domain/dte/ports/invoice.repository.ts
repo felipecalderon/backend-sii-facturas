@@ -16,6 +16,17 @@ export interface PaginatedResult<T> {
   total: number;
 }
 
+export type TransmissionStep =
+  | { stage: 'PREPARING'; recovery?: { updatedAt: Date; diagnosticXml: string } }
+  | { stage: 'READY' }
+  | { stage: 'SENDING' }
+  | { stage: 'SUBMITTED'; trackId: string; rawResponse?: string }
+  | { stage: 'UNCERTAIN'; rawResponse?: string; reason: string };
+
+export interface TransmissionRepository extends InvoiceRepository {
+  transition(invoice: Invoice, attemptId: string, step: TransmissionStep): Promise<void>;
+}
+
 export interface InvoiceRepository {
   save(invoice: Invoice): Promise<void>;
   findByFolio(

@@ -1,6 +1,7 @@
-import { create, fragment } from 'xmlbuilder2';
+import { create } from 'xmlbuilder2';
 import { Invoice } from '../../domain/dte/entities/invoice.entity.js';
 import { FiscalValidationError } from '../../domain/dte/errors/fiscal-domain.error.js';
+import { formatSiiDate, formatSiiTimestamp } from './sii-timestamps.js';
 import {
   findNonLatin1CodePoint,
   formatUnicodeCodePoint
@@ -25,17 +26,9 @@ export class DteXmlRenderer {
     }
 
     const docId = `F${invoice.folio}T${invoice.tipoDte.code}`;
-    const tmstDate =
-      options?.tmstFirma ??
-      (invoice.fechaEmision.getHours() === 0 &&
-      invoice.fechaEmision.getMinutes() === 0
-        ? new Date()
-        : invoice.fechaEmision);
-    const tmstFirmaStr = DteXmlRenderer.formatIsoTimestamp(tmstDate);
-    const fchEmisStr = DteXmlRenderer.formatDate(invoice.fechaEmision);
+    const fchEmisStr = formatSiiDate(invoice.fechaEmision);
 
-    // 1. Declarar ambos namespaces en DTE para conservar el contexto C14N
-    // al integrarlo en EnvioDTE.
+    // 1. Construir la vista XML que valida contra el XSD antes de firmar.
     const root = create({ version: '1.0', encoding: 'ISO-8859-1' })
       .ele('http://www.sii.cl/SiiDte', 'DTE', { version: '1.0' })
       .att('xmlns:xsi', 'http://www.w3.org/2001/XMLSchema-instance');
@@ -95,14 +88,22 @@ export class DteXmlRenderer {
     }
 
     // 3.4 Totales
+    const referencia = invoice.referencia;
+    if (invoice.tipoDte.isNote() !== !!referencia ||
+        (referencia && (!invoice.tipoDte.canCancel(referencia.tpoDocRef) || referencia.codRef !== 1))) {
+      throw new FiscalValidationError('La referencia de anulación no corresponde al tipo de nota');
+    }
+    const exenta = invoice.tipoDte.isFacturaExenta() || referencia?.tpoDocRef === 34 ||
+      (invoice.tipoDte.code === 56 && invoice.items.every(item => item.esExento));
+    if (exenta) invoice.totales.validateExempt(invoice.items);
     const totalesEle = encabezado.ele('Totales');
-    if (invoice.totales.getNetoClp() > 0) {
+    if (!exenta && invoice.totales.getNetoClp() > 0) {
       totalesEle.ele('MntNeto').txt(invoice.totales.getNetoClp().toString());
     }
-    if (invoice.totales.getExentoClp() > 0) {
+    if (exenta || invoice.totales.getExentoClp() > 0) {
       totalesEle.ele('MntExe').txt(invoice.totales.getExentoClp().toString());
     }
-    if (invoice.totales.getNetoClp() > 0) {
+    if (!exenta && invoice.totales.getNetoClp() > 0) {
       totalesEle.ele('TasaIVA').txt(invoice.totales.tasaIva.toString());
       totalesEle.ele('IVA').txt(invoice.totales.getIvaClp().toString());
     }
@@ -113,7 +114,8 @@ export class DteXmlRenderer {
       const detEle = docEle.ele('Detalle');
       detEle.ele('NroLinDet').txt(item.linea.toString());
 
-      if (item.esExento) {
+      // Formato DTE, detalle, nota 10: la exención global del 34 se indica por tipo.
+      if (!invoice.tipoDte.isFacturaExenta() && item.esExento) {
         detEle.ele('IndExe').txt('1');
       }
 
@@ -123,14 +125,19 @@ export class DteXmlRenderer {
         detEle.ele('DscItem').txt(item.descripcion);
       }
 
-      const qtyScaled = item.cantidad.getRawScaledAmount();
-      const qtyStr =
-        qtyScaled % 1000000n === 0n
-          ? (qtyScaled / 1000000n).toString()
-          : item.cantidad.toDecimalString(2);
-      detEle.ele('QtyItem').txt(qtyStr);
-
-      detEle.ele('PrcItem').txt(item.precioUnitario.toClpInteger().toString());
+      if (exenta || invoice.tipoDte.code === 56) {
+        // Dec12_6Type: conservar la precisión usada al calcular MontoItem.
+        detEle.ele('QtyItem').txt(item.cantidad.toDecimalString(6).replace(/\.?0+$/, ''));
+        detEle.ele('PrcItem').txt(item.precioUnitario.toDecimalString(6).replace(/\.?0+$/, ''));
+      } else {
+        const qtyScaled = item.cantidad.getRawScaledAmount();
+        const qtyStr =
+          qtyScaled % 1000000n === 0n
+            ? (qtyScaled / 1000000n).toString()
+            : item.cantidad.toDecimalString(2);
+        detEle.ele('QtyItem').txt(qtyStr);
+        detEle.ele('PrcItem').txt(item.precioUnitario.toClpInteger().toString());
+      }
 
       if (item.descuentoPct !== undefined && item.descuentoPct > 0) {
         detEle.ele('DescuentoPct').txt(item.descuentoPct.toString());
@@ -144,11 +151,22 @@ export class DteXmlRenderer {
       detEle.ele('MontoItem').txt(item.getMontoItemClp().toString());
     }
 
-    // 5. Incrustar el nodo TED intacto
-    docEle.import(fragment(invoice.tedXml));
+    if (referencia) {
+      const ref = docEle.ele('Referencia');
+      ref.ele('NroLinRef').txt('1');
+      ref.ele('TpoDocRef').txt(String(referencia.tpoDocRef));
+      ref.ele('FolioRef').txt(String(referencia.folioRef));
+      ref.ele('FchRef').txt(referencia.fchRef);
+      ref.ele('CodRef').txt(String(referencia.codRef));
+      ref.ele('RazonRef').txt(referencia.razonRef);
+    }
 
-    // 6. Timestamp de firma
-    docEle.ele('TmstFirma').txt(tmstFirmaStr);
+    // 5. Reservar el lugar del TED para que el renderizador no reformatee el CAF.
+    const tedMarker = 'TED_SII';
+    docEle.com(tedMarker);
+
+    // 6. Valor preliminar para validar el XSD. DteSigner lo fija al firmar.
+    docEle.ele('TmstFirma').txt(formatSiiTimestamp(options?.tmstFirma ?? new Date()));
 
     // 7. Firma XMLDSig (Placeholder estructural para validación de esquema XSD previo a M4)
     if (options?.includeSignaturePlaceholder !== false) {
@@ -188,7 +206,9 @@ export class DteXmlRenderer {
         );
     }
 
-    const xml = root.end({ prettyPrint: true });
+    const tedXml = invoice.tedXml;
+    const xml = root.end({ prettyPrint: true })
+      .replace(`<!--${tedMarker}-->`, () => tedXml);
     const nonLatin1CodePoint = findNonLatin1CodePoint(xml);
     if (nonLatin1CodePoint !== undefined) {
       throw new FiscalValidationError(
@@ -197,20 +217,5 @@ export class DteXmlRenderer {
     }
 
     return xml;
-  }
-
-  private static formatDate(date: Date): string {
-    const year = date.getFullYear();
-    const month = String(date.getMonth() + 1).padStart(2, '0');
-    const day = String(date.getDate()).padStart(2, '0');
-    return `${year}-${month}-${day}`;
-  }
-
-  private static formatIsoTimestamp(date: Date): string {
-    const dateStr = DteXmlRenderer.formatDate(date);
-    const hours = String(date.getHours()).padStart(2, '0');
-    const minutes = String(date.getMinutes()).padStart(2, '0');
-    const seconds = String(date.getSeconds()).padStart(2, '0');
-    return `${dateStr}T${hours}:${minutes}:${seconds}`;
   }
 }

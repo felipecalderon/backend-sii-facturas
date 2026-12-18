@@ -99,7 +99,16 @@ export class CafsController {
       );
     }
 
-    const xmlContent = file.buffer.toString('utf-8');
+    const declaration = file.buffer.subarray(0, 256).toString('latin1');
+    const isLatin1 = /^\s*<\?xml\b[^?]*\bencoding\s*=\s*(['"])ISO-8859-1\1/i.test(declaration);
+    let xmlContent: string;
+    try {
+      xmlContent = isLatin1
+        ? file.buffer.toString('latin1')
+        : new TextDecoder('utf-8', { fatal: true }).decode(file.buffer);
+    } catch {
+      throw new BadRequestException('El XML del CAF no se pudo decodificar en UTF-8 o ISO-8859-1');
+    }
 
     const result = await this.importCafUseCase.execute({
       tenantId,
@@ -122,7 +131,7 @@ export class CafsController {
     type: Number,
     required: true,
     description:
-      'Código numérico del DTE (ej: 33 = Factura, 34 = Exenta, 61 = Nota de Crédito)',
+      'Tipo de DTE (33 factura, 34 exenta, 56 nota de débito, 61 nota de crédito)',
     example: 33
   })
   @ApiResponse({

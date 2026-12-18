@@ -9,6 +9,8 @@ import {
 import type { Response, Request } from 'express';
 import {
   DomainError,
+  CancellationConflictError,
+  CancellationNotFoundError,
   FiscalValidationError,
   FiscalCalculationMismatchError,
   InvalidRutError,
@@ -100,7 +102,10 @@ export class FiscalExceptionFilter implements ExceptionFilter {
     }
 
     // 409 / 422: Folios o cálculo
-    if (error instanceof FoliosExhaustedError) {
+    if (error instanceof CancellationNotFoundError) {
+      return { status: HttpStatus.NOT_FOUND, error: 'Not Found' };
+    }
+    if (error instanceof FoliosExhaustedError || error instanceof CancellationConflictError) {
       return { status: HttpStatus.CONFLICT, error: 'Conflict' };
     }
     if (

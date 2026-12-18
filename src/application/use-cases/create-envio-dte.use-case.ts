@@ -9,6 +9,8 @@ import { Rut } from '../../domain/shared/rut.vo.js';
 import { NoActiveCertificateError } from '../../domain/certificate/errors/certificate-domain.error.js';
 import { TenantMismatchError } from '../../domain/folio/errors/folio-domain.error.js';
 import { FiscalValidationError } from '../../domain/dte/errors/fiscal-domain.error.js';
+import { SiiEnvironment } from '../../domain/sii/values/sii-domain.types.js';
+import { CERTIFICATION_NRO_RESOL } from '../../domain/sii/values/certification-caratula.js';
 
 export interface CreateEnvioDteDto {
   tenantId: string;
@@ -17,6 +19,7 @@ export interface CreateEnvioDteDto {
   rutReceptor?: string;
   fchResol: string;
   nroResol: number;
+  environment?: SiiEnvironment;
   validateXsd?: boolean;
 }
 
@@ -37,6 +40,9 @@ export class CreateEnvioDteUseCase {
 
     // Validar que todas las facturas pertenezcan al tenant y estén firmadas
     for (const invoice of dto.invoices) {
+      if (invoice.tipoDte.code !== dto.invoices[0].tipoDte.code) {
+        throw new FiscalValidationError('El sobre de facturas requiere un único tipo de DTE');
+      }
       if (invoice.tenantId !== dto.tenantId) {
         throw new TenantMismatchError(dto.tenantId, invoice.tenantId);
       }
@@ -68,6 +74,15 @@ export class CreateEnvioDteUseCase {
 
     const signedDteXmls = dto.invoices.map((inv) => inv.signedDteXml!);
 
+    // La emisión ya validó la resolución antes de asignar folio. Usar sus
+    // valores explícitos también al reintentar facturas históricas cuya
+    // copia del emisor no conservaba la fecha ni el número de resolución.
+    const fchResol = dto.fchResol;
+    const nroResol =
+      dto.environment === 'CERTIFICATION'
+        ? CERTIFICATION_NRO_RESOL
+        : dto.nroResol;
+
     const envioDteXml = EnvioDteBuilder.buildAndSign(
       signedDteXmls,
       certificate,
@@ -75,8 +90,8 @@ export class CreateEnvioDteUseCase {
         rutEmisor,
         rutEnvia,
         rutReceptor,
-        fchResol: dto.fchResol,
-        nroResol: dto.nroResol,
+        fchResol,
+        nroResol,
         tipoDte: dto.invoices[0].tipoDte.code
       }
     );

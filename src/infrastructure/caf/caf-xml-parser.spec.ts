@@ -46,6 +46,24 @@ czvL0l7t/e0IU5rF+0gRLnU1Mfvtsw1wYWcCAwEAAQJAXe+r6FqOqj8N12e/aV4v
     expect(result.cafXml).toContain('</CAF>');
   });
 
+  it('extrae el tipo 34 sin reserializar el CAF', () => {
+    const xml = sampleValidXml.replace('<TD>33</TD>', '<TD>34</TD>');
+    const result = CafXmlParser.parse(xml);
+    expect(result.tipoDte.code).toBe(34);
+    expect(result.idClave).toBe(100);
+    expect(xml).toContain(result.cafXml);
+  });
+
+  it.each([
+    ['<TD>33</TD>', '<TD>34x</TD>'],
+    ['<TD>33</TD>', '<TD>33</TD><TD>34</TD>'],
+    ['<IDK>100</IDK>', ''],
+    ['<IDK>100</IDK>', '<IDK>100</IDK><IDK>300</IDK>']
+  ])('rechaza metadatos de selección ambiguos o inválidos %s → %s', (original, replacement) => {
+    expect(() => CafXmlParser.parse(sampleValidXml.replace(original, replacement)))
+      .toThrow(InvalidCafXmlError);
+  });
+
   it('debe rechazar XML que no contenga el nodo <CAF>', () => {
     const invalidXml = '<AUTORIZACION><RSASK>key</RSASK></AUTORIZACION>';
     expect(() => CafXmlParser.parse(invalidXml)).toThrow(InvalidCafXmlError);

@@ -1,5 +1,6 @@
 import { Caf } from '../entities/caf.entity.js';
 import { TipoDte } from '../../dte/values/dte-type.vo.js';
+import type { SiiEnvironment } from '../../sii/values/sii-domain.types.js';
 
 export interface FolioStatus {
   rangoDesde: number;
@@ -16,14 +17,17 @@ export interface SaveCafResult {
 
 export interface FolioRepository {
   saveCaf(caf: Caf): Promise<SaveCafResult>;
-  findActiveCaf(tenantId: string, tipoDte: TipoDte): Promise<Caf | null>;
+  findActiveCaf(tenantId: string, tipoDte: TipoDte, environment?: SiiEnvironment): Promise<Caf | null>;
   allocateNextFolio(
     tenantId: string,
-    tipoDte: TipoDte
+    tipoDte: TipoDte,
+    environment: SiiEnvironment,
+    rutEmisor?: string
   ): Promise<{ folio: number; caf: Caf }>;
   getFolioStatus(
     tenantId: string,
-    tipoDte: TipoDte
+    tipoDte: TipoDte,
+    environment?: SiiEnvironment
   ): Promise<FolioStatus | null>;
 }
 

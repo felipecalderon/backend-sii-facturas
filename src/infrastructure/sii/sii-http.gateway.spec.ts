@@ -12,6 +12,9 @@ import { EnvioDteBuilder } from '../xml/envio-dte-builder.js';
 
 describe('SiiHttpGateway', () => {
   const originalFetch = globalThis.fetch;
+  const dteFragment = '<DTE><Documento ID="F55T33">Purén</Documento></DTE>';
+  const envioDteXml = '<?xml version="1.0" encoding="ISO-8859-1"?>' +
+    `<EnvioDTE><SetDTE>${dteFragment}</SetDTE></EnvioDTE>`;
 
   beforeEach(() => {
     vi.restoreAllMocks();
@@ -106,8 +109,6 @@ describe('SiiHttpGateway', () => {
         );
       });
 
-    const envioDteXml =
-      '<?xml version="1.0" encoding="ISO-8859-1"?><EnvioDTE>Purén</EnvioDTE>';
     const gateway = new SiiHttpGateway();
     const result = await gateway.sendDte({
       env: 'CERTIFICATION',
@@ -133,7 +134,7 @@ describe('SiiHttpGateway', () => {
       'latin1'
     );
     expect(uploadedXml).toBe(envioDteXml);
-    expect(DteSigner.verify).toHaveBeenCalledWith(envioDteXml, 'F55T33');
+    expect(DteSigner.verify).toHaveBeenCalledWith(dteFragment, 'F55T33');
     expect(EnvioDteBuilder.verify).toHaveBeenCalledWith(envioDteXml);
   });
 
@@ -149,7 +150,7 @@ describe('SiiHttpGateway', () => {
         token: 'SESSION_TOKEN_123',
         rutSender: Rut.of('15123456-9'),
         rutCompany: Rut.of('76123456-0'),
-        envioDteXml: '<EnvioDTE>Purén</EnvioDTE>',
+        envioDteXml,
         dteReferenceIds: ['F55T33']
       })
     ).rejects.toThrow(FiscalValidationError);
@@ -170,15 +171,12 @@ describe('SiiHttpGateway', () => {
         token: 'SESSION_TOKEN_123',
         rutSender: Rut.of('15123456-9'),
         rutCompany: Rut.of('76123456-0'),
-        envioDteXml: '<EnvioDTE>Purén</EnvioDTE>',
+        envioDteXml,
         dteReferenceIds: ['F55T33']
       })
     ).rejects.toThrow(FiscalValidationError);
 
-    expect(DteSigner.verify).toHaveBeenCalledWith(
-      '<EnvioDTE>Purén</EnvioDTE>',
-      'F55T33'
-    );
+    expect(DteSigner.verify).toHaveBeenCalledWith(dteFragment, 'F55T33');
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -219,7 +217,7 @@ describe('SiiHttpGateway', () => {
         token: 'TOKEN',
         rutSender: Rut.of('15123456-9'),
         rutCompany: Rut.of('76123456-0'),
-        envioDteXml: '<xml>',
+        envioDteXml,
         dteReferenceIds: ['F55T33']
       })
     ).rejects.toThrow(SiiSubmissionError);
@@ -305,6 +303,54 @@ describe('SiiHttpGateway', () => {
 
     expect(result.status).toBe('UNKNOWN');
     expect(result.glosa).toBe('Envio Procesado');
+  });
+
+  it.each([
+    { env: 'CERTIFICATION', host: 'maullin', tipoDte: '33' },
+    { env: 'CERTIFICATION', host: 'maullin', tipoDte: '61' },
+    { env: 'PRODUCTION', host: 'palena', tipoDte: '61' }
+  ] as const)('conserva los bloques de QueryEstDteAv para $tipoDte en $env', async ({ env, host, tipoDte }) => {
+    const header = '<SII:RESP_HDR><SII:ESTADO>0</SII:ESTADO></SII:RESP_HDR>';
+    const body = tipoDte === '61'
+      ? '<SII:RESP_BODY><RECIBIDO>SI</RECIBIDO><ESTADO>DOK</ESTADO><TRACKID>00000123</TRACKID>' +
+        '<GLOSA>Datos coinciden</GLOSA><NUMATENCION>641562</NUMATENCION></SII:RESP_BODY>'
+      : '<SII:RESP_BODY><RECIBIDO>NO</RECIBIDO><ESTADO>FAU</ESTADO>' +
+        '<GLOSA>Documento No Recibido por el SII</GLOSA><NUMATENCION>641562</NUMATENCION></SII:RESP_BODY>';
+    const innerXml = `<SII:RESPUESTA xmlns:SII="http://www.sii.cl/XMLSchema">${header}${body}</SII:RESPUESTA>`;
+    const escaped = innerXml.replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    globalThis.fetch = vi.fn().mockResolvedValue(new Response(
+      `<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/">
+        <soap:Body><getEstDteAvResponse><getEstDteAvReturn>${escaped}</getEstDteAvReturn></getEstDteAvResponse></soap:Body>
+      </soap:Envelope>`
+    ));
+
+    const result = await new SiiHttpGateway().queryDteStatus({
+      env,
+      rutEmpresa: '76123456',
+      dvEmpresa: '0',
+      rutReceptor: '12345678',
+      dvReceptor: '5',
+      tipoDte,
+      folioDte: '91',
+      fechaEmisionDte: '09-12-2026',
+      montoDte: '11900',
+      firmaDte: 'YXNk',
+      token: 'TOKEN'
+    });
+
+    expect(globalThis.fetch).toHaveBeenCalledWith(
+      `https://${host}.sii.cl/DTEWS/services/QueryEstDteAv`,
+      expect.objectContaining({ body: expect.stringContaining(`>${tipoDte}</TipoDte>`) })
+    );
+    expect(result).toMatchObject({
+      RESP_HDR: expect.stringContaining('<SII:ESTADO>0</SII:ESTADO>'),
+      RESP_BODY: expect.stringContaining('<NUMATENCION>641562</NUMATENCION>'),
+      ESTADO: tipoDte === '61' ? 'DOK' : 'FAU',
+      GLOSA: tipoDte === '61' ? 'Datos coinciden' : 'Documento No Recibido por el SII',
+      RECIBIDO: tipoDte === '61' ? 'SI' : 'NO',
+      TRACKID: tipoDte === '61' ? '00000123' : null,
+      rawResponse: innerXml
+    });
   });
 
   it('debe lanzar SiiConnectionError ante fallo de red o timeout', async () => {

@@ -75,6 +75,16 @@ describe('CafsController', () => {
       expect(resMock.status).toHaveBeenCalledWith(201);
     });
 
+    it('debe preservar texto ISO-8859-1 declarado en el archivo CAF', async () => {
+      const xmlContent = '<?xml version="1.0" encoding="ISO-8859-1"?>\r\n<CAF><RS>Compañía</RS></CAF>';
+      const buffer = Buffer.from(xmlContent, 'latin1');
+      await controller.importCaf('tenant-123', {
+        originalname: 'folio_33.xml', mimetype: 'application/xml', buffer, size: buffer.length
+      }, resMock as Response);
+
+      expect(importCafUseCaseMock.execute).toHaveBeenCalledWith({ tenantId: 'tenant-123', xmlContent });
+    });
+
     it('debe responder HTTP 200 cuando el CAF ya estaba registrado (reimportación idéntica)', async () => {
       vi.mocked(importCafUseCaseMock.execute!).mockResolvedValue({
         tenantId: 'tenant-123',

@@ -1,6 +1,7 @@
 import { SignedXml } from 'xml-crypto';
 import { DigitalCertificate } from '../../domain/certificate/values/digital-certificate.vo.js';
 import { FiscalValidationError } from '../../domain/dte/errors/fiscal-domain.error.js';
+import { buildSiiKeyInfo, formatSiiSignatureValue } from './sii-signature-format.js';
 
 export class SiiSeedSigner {
   public static sign(semilla: string, certificate: DigitalCertificate): string {
@@ -30,15 +31,7 @@ export class SiiSeedSigner {
       digestAlgorithm: 'http://www.w3.org/2000/09/xmldsig#sha1'
     });
 
-    const { modulus, exponent } = certificate.getModulusAndExponent();
-    const cleanCert = certificate.getCleanCertificate();
-
-    sig.getKeyInfoContent = () => {
-      return (
-        `<KeyValue><RSAKeyValue><Modulus>${modulus}</Modulus><Exponent>${exponent}</Exponent></RSAKeyValue></KeyValue>` +
-        `<X509Data><X509Certificate>${cleanCert}</X509Certificate></X509Data>`
-      );
-    };
+    sig.getKeyInfoContent = () => buildSiiKeyInfo(certificate);
 
     sig.computeSignature(unsignedXml, {
       location: {
@@ -47,7 +40,7 @@ export class SiiSeedSigner {
       }
     });
 
-    const signedXml = sig.getSignedXml();
+    const signedXml = formatSiiSignatureValue(sig.getSignedXml());
     return `<?xml version="1.0" encoding="ISO-8859-1"?>\n${signedXml}`;
   }
 

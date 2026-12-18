@@ -5,6 +5,9 @@ export abstract class DomainError extends Error {
   }
 }
 
+export class CancellationConflictError extends DomainError {}
+export class CancellationNotFoundError extends DomainError {}
+
 export class InvalidRutError extends DomainError {
   constructor(rut: string, reason?: string) {
     super(`RUT inválido '${rut}'${reason ? `: ${reason}` : ''}`);

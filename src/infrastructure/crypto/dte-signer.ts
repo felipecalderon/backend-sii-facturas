@@ -1,6 +1,9 @@
 import { SignedXml } from 'xml-crypto';
 import { DigitalCertificate } from '../../domain/certificate/values/digital-certificate.vo.js';
 import { FiscalValidationError } from '../../domain/dte/errors/fiscal-domain.error.js';
+import { formatSiiTimestamp, readSiiTimestamp } from '../xml/sii-timestamps.js';
+import { findXmlFragments, readXmlAttribute } from '../xml/xml-fragments.js';
+import { buildSiiKeyInfo, formatSiiSignature } from './sii-signature-format.js';
 
 export class DteSigner {
   public static sign(
@@ -8,7 +11,10 @@ export class DteSigner {
     certificate: DigitalCertificate,
     docId: string
   ): string {
-    if (!dteXml || !dteXml.includes('<DTE')) {
+    const fragments = findXmlFragments(dteXml, 'DTE', 'DTE/Documento', 'DTE/Signature');
+    const roots = fragments.filter(({ path }) => path === 'DTE');
+    const [root] = roots;
+    if (!root || roots.length !== 1) {
       throw new FiscalValidationError(
         'El XML del DTE no es válido para firmar'
       );
@@ -18,13 +24,28 @@ export class DteSigner {
         'El ID del Documento a firmar es obligatorio'
       );
     }
+    const documents = fragments.filter(({ path }) => path === 'DTE/Documento');
+    if (documents.length !== 1 || readXmlAttribute(documents[0].openingTag, 'ID') !== docId) {
+      throw new FiscalValidationError('El ID solicitado no corresponde al Documento del DTE');
+    }
+    const signatures = fragments.filter(({ path }) => path === 'DTE/Signature');
+    if (signatures.length > 1) {
+      throw new FiscalValidationError('El DTE contiene más de un nodo Signature');
+    }
 
-    // 1. Remover cualquier placeholder de firma previo si existiera
-    const cleanXml = dteXml
-      .replace(/<Signature[\s\S]*?<\/Signature>/gi, '')
-      .replace(/<\?xml[\s\S]*?\?>/i, '')
-      .replace(/<\/Documento>\s*<\/DTE>/, '</Documento>\n</DTE>')
-      .trim();
+    // Las declaraciones del renderer sirven a la vista XSD. La firma usa
+    // el mismo fragmento independiente que se extraerá del sobre.
+    const rootTag = root.openingTag.replace(
+      /\s+([\w:.-]+)\s*=\s*(?:"[^"]*"|'[^']*')/g,
+      (attribute, name: string) => name === 'xmlns' || name === 'xmlns:xsi' ? '' : attribute
+    );
+    const [placeholder] = signatures;
+    const bodyStart = root.start + root.openingTag.length;
+    const body = placeholder
+      ? dteXml.slice(bodyStart, placeholder.start) + dteXml.slice(placeholder.end, root.end)
+      : dteXml.slice(bodyStart, root.end);
+    const cleanXml = (rootTag + body)
+      .replace(/<\/Documento>\s*<\/DTE>/, '</Documento>\n</DTE>');
 
     // 2. Configurar SignedXml para DTE según normativa SII
     const sig = new SignedXml();
@@ -36,44 +57,39 @@ export class DteSigner {
       'http://www.w3.org/TR/2001/REC-xml-c14n-20010315';
 
     // Referencia al Documento con C14N y SHA-1
+    const documentXPath = "/*[local-name()='DTE']/*[local-name()='Documento']";
     sig.addReference({
-      xpath: `//*[@ID='${docId}']`,
+      xpath: documentXPath,
       transforms: ['http://www.w3.org/TR/2001/REC-xml-c14n-20010315'],
       digestAlgorithm: 'http://www.w3.org/2000/09/xmldsig#sha1'
     });
 
-    const { modulus, exponent } = certificate.getModulusAndExponent();
-    const cleanCert = certificate.getCleanCertificate();
+    sig.getKeyInfoContent = () => buildSiiKeyInfo(certificate);
 
-    // Construir KeyInfo con KeyValue (RSA) y X509Data con saltos de línea para evitar CHR-00002
-    sig.getKeyInfoContent = () => {
-      return (
-        '\n<KeyValue>\n' +
-        `<RSAKeyValue>\n<Modulus>${modulus}</Modulus>\n<Exponent>${exponent}</Exponent>\n</RSAKeyValue>\n` +
-        '</KeyValue>\n' +
-        `<X509Data>\n<X509Certificate>${cleanCert}</X509Certificate>\n</X509Data>`
-      );
-    };
-
-    // 3. Computar firma e insertar después de Documento dentro de DTE
-    sig.computeSignature(cleanXml, {
+    // 3. Fijar TmstFirma antes de calcular el digest de Documento.
+    const tsted = readSiiTimestamp(cleanXml, 'TSTED');
+    const tmstFirma = formatSiiTimestamp(new Date());
+    if (tmstFirma < tsted) {
+      throw new FiscalValidationError('TmstFirma no puede ser anterior a TSTED');
+    }
+    const signatureTimestamp = /<TmstFirma>[^<]*<\/TmstFirma>(?=\s*<\/Documento>)/;
+    if (!signatureTimestamp.test(cleanXml)) {
+      throw new FiscalValidationError('El XML del DTE no contiene TmstFirma en Documento');
+    }
+    const xmlToSign = cleanXml.replace(signatureTimestamp, `<TmstFirma>${tmstFirma}</TmstFirma>`);
+    sig.computeSignature(xmlToSign, {
       location: {
-        reference: `//*[local-name()='Documento']`,
+        reference: documentXPath,
         action: 'after'
       }
     });
 
-    let signedXmlContent = sig.getSignedXml();
-    // Asegurar saltos de línea para que ninguna línea exceda el buffer del SII (CHR-00002: Line too long)
-    signedXmlContent = signedXmlContent
-      .replace(/<\/Documento><Signature\b/, '</Documento>\n<Signature')
-      .replace(
-        /<\/SignedInfo><SignatureValue>/,
-        '</SignedInfo>\n<SignatureValue>'
-      )
-      .replace(/<\/SignatureValue><KeyInfo>/, '</SignatureValue>\n<KeyInfo>')
-      .replace(/<\/KeyInfo><\/Signature>/, '</KeyInfo>\n</Signature>')
-      .replace(/<\/Signature><\/DTE>/, '</Signature>\n</DTE>');
+    // Insertar solo la firma para no volver a serializar Documento ni el CAF.
+    const signature = formatSiiSignature(sig.getSignatureXml());
+    const signedXmlContent = xmlToSign.replace(
+      /<\/Documento>(?=\s*<\/DTE>)/,
+      () => `</Documento>\n${signature}`
+    );
 
     // 4. Restaurar declaración ISO-8859-1 requerida por el SII
     return `<?xml version="1.0" encoding="ISO-8859-1"?>\n${signedXmlContent}`;
@@ -81,27 +97,26 @@ export class DteSigner {
 
   public static verify(signedDteXml: string, referenceId?: string): boolean {
     try {
+      const [document, signature, ...remaining] = findXmlFragments(
+        signedDteXml, 'DTE/Documento', 'DTE/Signature'
+      );
+      if (document?.path !== 'DTE/Documento' || signature?.path !== 'DTE/Signature' || remaining.length) {
+        return false;
+      }
+      const documentId = readXmlAttribute(document.openingTag, 'ID');
+      if (!documentId || (referenceId !== undefined && documentId !== referenceId)) {
+        return false;
+      }
+
       const sig = new SignedXml({
         getCertFromKeyInfo: SignedXml.getCertFromKeyInfo
       });
       sig.idAttributes = ['ID', 'Id', 'id'];
 
-      const signatures =
-        signedDteXml.match(/<Signature\b[\s\S]*?<\/Signature>/gi) ?? [];
-      const signatureMatch = referenceId
-        ? signatures.find((signature) => {
-            const referenceMatch = signature.match(
-              /<Reference\b[^>]*\bURI\s*=\s*(["'])#([^"']+)\1/i
-            );
-            return referenceMatch?.[2] === referenceId;
-          })
-        : signatures[0];
-      if (!signatureMatch) {
-        return false;
-      }
-
-      sig.loadSignature(signatureMatch);
-      return sig.checkSignature(signedDteXml);
+      sig.loadSignature(signedDteXml.slice(signature.start, signature.end));
+      const [reference, ...otherReferences] = sig.getReferences();
+      return reference?.uri === `#${documentId}` &&
+        otherReferences.length === 0 && sig.checkSignature(signedDteXml);
     } catch {
       return false;
     }

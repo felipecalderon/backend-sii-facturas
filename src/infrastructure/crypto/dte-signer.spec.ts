@@ -74,7 +74,9 @@ describe('DteSigner', () => {
     inv.stampTed(ted.rawXml);
 
     const docId = `F${inv.folio}T${inv.tipoDte.code}`;
-    const dteXml = DteXmlRenderer.render(inv);
+    const dteXml = DteXmlRenderer.render(inv, {
+      tmstFirma: new Date('2026-01-02T12:00:00Z')
+    });
     inv.setDteXml(dteXml);
 
     return { invoice: inv, docId, dteXml };
@@ -94,21 +96,35 @@ describe('DteSigner', () => {
 
     const signedXml = DteSigner.sign(dteXml, cert, docId);
 
+    expect(dteXml).toContain('<TmstFirma>2026-01-02T09:00:00</TmstFirma>');
+    expect(signedXml).not.toContain('<TmstFirma>2026-01-02T09:00:00</TmstFirma>');
     expect(signedXml).toBeDefined();
     expect(signedXml).toContain('<?xml version="1.0" encoding="ISO-8859-1"?>');
+    expect(signedXml).toContain('<DTE version="1.0">');
     expect(signedXml).toContain(
       '<Signature xmlns="http://www.w3.org/2000/09/xmldsig#">'
     );
     expect(signedXml).toContain(`<Reference URI="#${docId}">`);
     expect(signedXml).toMatch(/<KeyValue>\s*<RSAKeyValue>\s*<Modulus>/);
     expect(signedXml).toMatch(/<X509Data>\s*<X509Certificate>/);
+    const fields = [...signedXml.matchAll(
+      /<(SignatureValue|X509Certificate|Modulus|Exponent|DigestValue)>([^<]+)<\/\1>/g
+    )];
+    expect(fields.map(([, name]) => name).sort()).toEqual(
+      ['DigestValue', 'Exponent', 'Modulus', 'SignatureValue', 'X509Certificate']
+    );
+    expect(fields.every(([, , value]) => value.trim().split('\n').every((line) => line.length <= 76)))
+      .toBe(true);
 
     const isValidSig = DteSigner.verify(signedXml);
     expect(isValidSig).toBe(true);
 
     // Validación formal contra el esquema oficial DTE_v10.xsd
-    const xsdResult = await XsdValidator.validateDte(signedXml);
+    expect((await XsdValidator.validateDte(signedXml)).isValid).toBe(false);
+    const xsdResult = await XsdValidator.validateSignedDte(signedXml);
     expect(xsdResult.isValid).toBe(true);
+    const schemaView = signedXml.replace('<DTE ', '<DTE xmlns="http://www.sii.cl/SiiDte" ');
+    expect(DteSigner.verify(schemaView)).toBe(false);
   });
 
   it('debe invalidar la firma si se altera el contenido de Documento', () => {

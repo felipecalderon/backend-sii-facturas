@@ -1,7 +1,8 @@
 import { Injectable, Optional } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
 import {
-  InvoiceRepository,
+  TransmissionRepository,
+  TransmissionStep,
   FindInvoicesFilters,
   PaginatedResult
 } from '../../../domain/dte/ports/invoice.repository.js';
@@ -18,9 +19,10 @@ import { InvoiceItem } from '../../../domain/dte/entities/invoice-item.entity.js
 import { InvoiceTotals } from '../../../domain/dte/values/invoice-totals.vo.js';
 import { InvoiceDocument, getInvoiceModel } from './schemas/invoice.schema.js';
 import { Model } from 'mongoose';
+import { FiscalValidationError } from '../../../domain/dte/errors/fiscal-domain.error.js';
 
 @Injectable()
-export class MongoInvoiceRepository implements InvoiceRepository {
+export class MongoInvoiceRepository implements TransmissionRepository {
   private readonly invoiceModel: Model<InvoiceDocument>;
 
   constructor(
@@ -31,12 +33,84 @@ export class MongoInvoiceRepository implements InvoiceRepository {
     this.invoiceModel = customModel ?? getInvoiceModel();
   }
 
+  // Cada paso adquiere el siguiente permiso mediante una sola escritura condicional.
+  // Nunca liberar por tiempo: tras SENDING la recepción puede ser desconocida.
+  public async transition(invoice: Invoice, attemptId: string, step: TransmissionStep): Promise<void> {
+    if (!invoice.environment || !invoice.folio || !invoice.signedDteXml || !attemptId) {
+      throw new FiscalValidationError('Identidad de transmisión incompleta');
+    }
+    const filter: Record<string, unknown> = {
+      tenantId: invoice.tenantId, tipoDte: invoice.tipoDte.code, folio: invoice.folio,
+      environment: invoice.environment, idempotencyKey: invoice.idempotencyKey ?? null,
+      signedDteXml: invoice.signedDteXml, estado: InvoiceStatus.PERSISTED, trackId: null
+    };
+    const now = new Date();
+    const fields: Record<string, unknown> = {};
+    if (step.stage === 'PREPARING') {
+      filter.transmission = { $exists: false };
+      filter.envioDteXml = null;
+      if (step.recovery) filter.updatedAt = step.recovery.updatedAt;
+      fields.transmission = {
+        attemptId, stage: step.stage, claimedAt: now, requiresReconciliation: false,
+        diagnosticXml: step.recovery?.diagnosticXml
+      };
+    } else {
+      if (!invoice.envioDteXml) throw new FiscalValidationError('Falta el sobre firmado');
+      filter['transmission.attemptId'] = attemptId;
+      filter['transmission.stage'] = step.stage === 'READY' ? 'PREPARING'
+        : step.stage === 'SENDING' ? 'READY' : 'SENDING';
+      filter.envioDteXml = step.stage === 'READY' ? null : invoice.envioDteXml;
+      fields['transmission.stage'] = step.stage;
+      if (step.stage === 'READY') {
+        fields.envioDteXml = invoice.envioDteXml;
+        fields['transmission.readyAt'] = now;
+      } else if (step.stage === 'SENDING') {
+        fields['transmission.startedAt'] = now;
+        fields['transmission.requiresReconciliation'] = true;
+      } else {
+        fields['transmission.finishedAt'] = now;
+        fields['transmission.rawResponse'] = step.rawResponse;
+        if (step.stage === 'SUBMITTED') {
+          fields.estado = InvoiceStatus.SUBMITTED;
+          fields.trackId = step.trackId;
+          fields['transmission.requiresReconciliation'] = false;
+        } else {
+          fields.estado = InvoiceStatus.UNKNOWN;
+          fields['transmission.reason'] = step.reason;
+        }
+      }
+    }
+    const result = await this.invoiceModel.updateOne(filter, { $set: fields }, {
+      upsert: false, writeConcern: { w: 'majority', j: true }
+    });
+    if (!result.acknowledged || result.modifiedCount !== 1) {
+      throw new FiscalValidationError('Transmisión bloqueada: cambió el documento o el intento');
+    }
+  }
+
   public async save(invoice: Invoice): Promise<void> {
     const data = this.toDocumentData(invoice);
 
+    // Los índices únicos impiden que una emisión concurrente sobrescriba un intento.
+    if (invoice.estado === InvoiceStatus.PERSISTED) {
+      await this.invoiceModel.create(data);
+      return;
+    }
+
+    // Una consulta tardía no debe devolver una anulación ya resuelta al estado pendiente.
+    if (invoice.tipoDte.isNote()) {
+      await this.invoiceModel.updateOne({
+        tenantId: invoice.tenantId, environment: invoice.environment,
+        tipoDte: invoice.tipoDte.code, folio: invoice.folio, idempotencyKey: invoice.idempotencyKey,
+        trackId: invoice.trackId,
+        estado: { $nin: [InvoiceStatus.ACCEPTED, InvoiceStatus.REJECTED] }
+      }, { $set: { estado: data.estado, glosaRechazo: data.glosaRechazo, observaciones: data.observaciones } });
+      return;
+    }
+
     if (invoice.idempotencyKey) {
       await this.invoiceModel.findOneAndUpdate(
-        { tenantId: invoice.tenantId, idempotencyKey: invoice.idempotencyKey },
+        { tenantId: invoice.tenantId, tipoDte: invoice.tipoDte.code, idempotencyKey: invoice.idempotencyKey },
         { $set: data },
         { upsert: true, returnDocument: 'after' }
       );
@@ -139,6 +213,8 @@ export class MongoInvoiceRepository implements InvoiceRepository {
     return {
       tenantId: invoice.tenantId,
       tipoDte: invoice.tipoDte.code,
+      environment: invoice.environment,
+      referencia: invoice.referencia,
       folio: invoice.folio,
       fechaEmision: invoice.fechaEmision,
       emisor: {
@@ -150,7 +226,9 @@ export class MongoInvoiceRepository implements InvoiceRepository {
         comuna: invoice.emisor.comuna,
         ciudad: invoice.emisor.ciudad,
         correo: invoice.emisor.correo,
-        telefono: invoice.emisor.telefono
+        telefono: invoice.emisor.telefono,
+        fchResol: invoice.emisor.fchResol,
+        nroResol: invoice.emisor.nroResol
       },
       receptor: {
         rut: invoice.receptor.rut.toCanonical(),
@@ -207,7 +285,9 @@ export class MongoInvoiceRepository implements InvoiceRepository {
       comuna: doc.emisor.comuna,
       ciudad: doc.emisor.ciudad,
       correo: doc.emisor.correo,
-      telefono: doc.emisor.telefono
+      telefono: doc.emisor.telefono,
+      fchResol: doc.emisor.fchResol,
+      nroResol: doc.emisor.nroResol
     });
 
     const receptor = Receiver.create({
@@ -248,6 +328,14 @@ export class MongoInvoiceRepository implements InvoiceRepository {
 
     return Invoice.reconstitute({
       tenantId: doc.tenantId,
+      environment: doc.environment,
+      referencia: doc.referencia && {
+        tpoDocRef: doc.referencia.tpoDocRef,
+        folioRef: doc.referencia.folioRef,
+        fchRef: doc.referencia.fchRef,
+        codRef: doc.referencia.codRef,
+        razonRef: doc.referencia.razonRef
+      },
       tipoDte: TipoDte.of(doc.tipoDte),
       folio: doc.folio,
       fechaEmision: doc.fechaEmision,
@@ -261,6 +349,8 @@ export class MongoInvoiceRepository implements InvoiceRepository {
       dteXml: doc.dteXml,
       signedDteXml: doc.signedDteXml,
       envioDteXml: doc.envioDteXml,
+      transmissionStage: doc.transmission?.stage,
+      updatedAt: doc.updatedAt,
       trackId: doc.trackId,
       glosaRechazo: doc.glosaRechazo,
       observaciones: doc.observaciones ? [...doc.observaciones] : undefined
